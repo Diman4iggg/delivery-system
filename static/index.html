@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Доставка еды</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <section id="login-screen" hidden>
+    <div class="intro"><span class="brand">Доставка еды</span><p>Из любимого ресторана<br>к вашему столу.</p></div>
+    <form id="login-form">
+      <h1>Вход в аккаунт</h1>
+      <label>Логин<input name="login" autocomplete="username" required maxlength="50"></label>
+      <label>Пароль<input type="password" name="password" autocomplete="current-password" required maxlength="256"></label>
+      <button type="submit">Войти</button>
+    </form>
+  </section>
+  <div id="workspace" hidden>
+    <aside><div class="brand">Доставка еды</div><nav id="nav" aria-label="Разделы"></nav>
+      <div class="identity"><strong id="identity"></strong><button id="logout" class="secondary">Выйти</button></div>
+    </aside>
+    <main id="content" tabindex="-1"></main>
+  </div>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+  <dialog id="dialog"><form id="editor"></form></dialog>
+</body>
+</html>

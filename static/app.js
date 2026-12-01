@@ -1,0 +1,313 @@
+const $ = (selector) => document.querySelector(selector);
+const content = $('#content');
+const dialog = $('#dialog');
+const editor = $('#editor');
+const text = (value) => String(value ?? '—').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money = (value) => new Intl.NumberFormat('ru-BY', {style:'currency', currency:'BYN'}).format(value);
+const timestamp = (value) => value ? text(value.replace('T', ' ').slice(0, 16)) : '—';
+const statusNames = {CREATED:'Новый', CONFIRMED:'Подтверждён', PREPARING:'Готовится', READY:'Готов', DELIVERING:'В пути', COMPLETED:'Завершён', CANCELLED:'Отменён', ACTIVE:'Активен', BLOCKED:'Заблокирован', DELETED:'Удалён'};
+const roleNames = {admin:'Администратор', customer:'Клиент', courier:'Курьер'};
+const actionNames = {LOGIN:'Вход', CREATE:'Добавление', UPDATE:'Изменение', DELETE:'Удаление', ASSIGN:'Назначение', REFRESH:'Пересчёт'};
+let session;
+let cart = {restaurant: null, items: new Map()};
+let active;
+let noticeTimer;
+
+class RequestError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+async function api(path, method = 'GET', data) {
+  const headers = {Accept:'application/json'};
+  if (session) headers['X-CSRF-Token'] = session.csrf;
+  if (data !== undefined) headers['Content-Type'] = 'application/json';
+  const response = await fetch(path, {method, headers, body: data === undefined ? undefined : JSON.stringify(data)});
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = Array.isArray(result?.detail) ? result.detail.map(item => `${item.loc.at(-1)}: ${item.msg}`).join(' · ') : result?.detail;
+    throw new RequestError(response.status, detail || 'Сервер не смог обработать запрос');
+  }
+  return result;
+}
+
+function notify(message, error = false) {
+  clearTimeout(noticeTimer);
+  const notice = $('#notice');
+  notice.textContent = message;
+  notice.hidden = false;
+  notice.classList.toggle('error', error);
+  noticeTimer = setTimeout(() => { notice.hidden = true; }, 4600);
+}
+
+async function run(action) {
+  try { await action(); }
+  catch (error) {
+    if (error.status === 401 && session) { if (dialog.open) dialog.close(); showLogin(); }
+    notify(error.message, true);
+  }
+}
+
+function showLogin() {
+  session = null;
+  cart = {restaurant:null, items:new Map()};
+  $('#workspace').hidden = true;
+  $('#login-screen').hidden = false;
+  $('#login-form').reset();
+  $('#login-form input').focus();
+}
+
+const tag = (value) => `<span class="tag">${text(statusNames[value] ?? value)}</span>`;
+const button = (label, attribute, value, primary = false) => `<button type="button" ${primary ? '' : 'class="secondary"'} data-${attribute}="${text(value)}">${text(label)}</button>`;
+const option = (id, name, selected) => `<option value="${text(id)}"${String(id) === String(selected) ? ' selected' : ''}>${text(name)}</option>`;
+const field = (label, name, value = '', extra = '') => `<label>${text(label)}<input name="${name}" value="${text(value ?? '')}" ${extra}></label>`;
+const select = (label, name, options) => `<label>${text(label)}<select name="${name}">${options}</select></label>`;
+const table = (heads, rows) => rows.length ? `<div class="table-box"><table><thead><tr>${heads.map(h => `<th scope="col">${text(h)}</th>`).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${row.map(cell => `<td>${cell}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '<p class="empty">Записей нет</p>';
+const formData = (form) => Object.fromEntries(new FormData(form));
+const fields = (values) => new URLSearchParams(Object.entries(values).filter(([, value]) => value !== '')).toString();
+
+function edit(title, body, save, buttonText = 'Сохранить') {
+  editor.innerHTML = `<h2>${text(title)}</h2>${body}<div class="actions"><button type="submit">${text(buttonText)}</button><button type="button" id="cancel-editor" class="secondary">Отмена</button></div>`;
+  $('#cancel-editor').onclick = () => dialog.close();
+  editor.onsubmit = (event) => {
+    event.preventDefault();
+    submitOnce(editor, async () => { await save(formData(editor)); dialog.close(); });
+  };
+  dialog.showModal();
+}
+
+function submitOnce(form, action) {
+  const submit = form.querySelector('[type=submit]');
+  if (submit.disabled) return;
+  submit.disabled = true;
+  run(async () => {
+    try { await action(); }
+    finally { submit.disabled = false; }
+  });
+}
+
+function clicks(key, callback) {
+  content.querySelectorAll(`[data-${key}]`).forEach((element) => {
+    element.onclick = () => run(() => callback(Number(element.dataset[key])));
+  });
+}
+
+function clearAndLoad(title) { content.innerHTML = `<h1>${text(title)}</h1><p class="muted">Загрузка…</p>`; }
+
+async function navigate(section) {
+  active = section;
+  document.querySelectorAll('#nav button').forEach(element => {
+    if (element.dataset.section === section) element.setAttribute('aria-current', 'page');
+    else element.removeAttribute('aria-current');
+  });
+  clearAndLoad(screens[section].label);
+  await screens[section].render();
+}
+
+async function signedIn(account) {
+  session = account;
+  $('#login-screen').hidden = true;
+  $('#workspace').hidden = false;
+  $('#identity').textContent = `${account.login} · ${roleNames[account.role] ?? account.role}`;
+  const sections = account.role === 'admin' ? ['adminorders','queue','dishes','users','audit','stats'] : account.role === 'customer' ? ['restaurants','cart','myorders','addresses'] : ['courier'];
+  $('#nav').innerHTML = sections.map(section => button(screens[section].label, 'section', section)).join('');
+  $('#nav').querySelectorAll('button').forEach(element => { element.onclick = () => run(() => navigate(element.dataset.section)); });
+  await navigate(sections[0]);
+}
+
+$('#login-form').onsubmit = (event) => {
+  event.preventDefault();
+  submitOnce(event.currentTarget, async () => {
+    const account = await api('/api/login', 'POST', formData(event.target));
+    event.target.reset();
+    await signedIn(account);
+  });
+};
+
+$('#logout').onclick = () => run(async () => { await api('/api/logout', 'POST'); showLogin(); });
+
+async function restaurants() {
+  const rows = await api('/api/restaurants');
+  if (active !== 'restaurants') return;
+  content.innerHTML = '<h1>Рестораны</h1>' + table(['Ресторан', 'Адрес', 'Статус', ''], rows.map(row => [text(row.name), addressLabel(row), row.status === 'OPEN' ? 'Открыт' : 'Закрыт', button('Открыть меню', 'menu', row.id)]));
+  clicks('menu', (id) => menu(rows.find(row => row.id === id)));
+}
+
+async function menu(restaurant) {
+  const dishes = await api(`/restaurants/${restaurant.id}/menu`);
+  if (active !== 'restaurants') return;
+  content.innerHTML = `<div class="toolbar">${button('К ресторанам','back',1)}${button('Открыть корзину','gocart',1)}</div><h1>${text(restaurant.name)}</h1>` + table(['Блюдо', 'Категория', 'Цена', ''], dishes.map(dish => [`<strong>${text(dish.dish_name)}</strong><br><small>${text(dish.description)}</small>`, text(dish.category_name), money(dish.price), button('Добавить', 'add', dish.dish_id)]));
+  clicks('back', restaurants);
+  clicks('gocart', () => navigate('cart'));
+  clicks('add', (id) => {
+    if (restaurant.status !== 'OPEN') { notify('Ресторан сейчас не принимает заказы', true); return; }
+    if (cart.restaurant && cart.restaurant.id !== restaurant.id && !window.confirm('Заменить блюда из другого ресторана?')) return;
+    if (cart.restaurant?.id !== restaurant.id) cart = {restaurant, items:new Map()};
+    const existing = cart.items.get(id);
+    const dish = dishes.find(entry => entry.dish_id === id);
+    cart.items.set(id, {...dish, quantity:Math.min(99, (existing?.quantity ?? 0) + 1)});
+    notify(`${dish.dish_name} · в корзине ${cart.items.get(id).quantity}`);
+  });
+}
+
+const addressLabel = ({city, street, house_number, apartment}) => text([city, street, house_number, apartment && `кв. ${apartment}`].filter(Boolean).join(', '));
+
+async function renderCart() {
+  content.innerHTML = '<h1>Корзина</h1>';
+  if (!cart.items.size) { content.innerHTML += '<p class="empty">Корзина пуста</p>'; return; }
+  const addresses = await api('/api/addresses');
+  if (active !== 'cart') return;
+  const items = [...cart.items.values()];
+  content.innerHTML += `<h2>${text(cart.restaurant.name)}</h2>` + table(['Блюдо', 'Количество', 'Сумма', ''], items.map(item => [text(item.dish_name), `${button('−','less',item.dish_id)} ${item.quantity} ${button('+','more',item.dish_id)}`, money(item.price * item.quantity), button('Удалить','remove',item.dish_id)]));
+  content.innerHTML += `<p class="cart-total">Итого ${money(items.reduce((total,item) => total + item.price * item.quantity, 0))}</p>`;
+  if (addresses.length) {
+    content.innerHTML += `<form id="checkout" class="toolbar">${select('Адрес доставки','address_id',addresses.map(address => option(address.id, [address.city,address.street,address.house_number,address.apartment && `кв. ${address.apartment}`].filter(Boolean).join(', '))).join(''))}<button type="submit">Оформить заказ</button></form>`;
+    $('#checkout').onsubmit = (event) => {
+      event.preventDefault();
+      submitOnce(event.currentTarget, async () => {
+        const order = await api('/api/orders', 'POST', {restaurant_id:cart.restaurant.id, address_id:Number(formData(event.target).address_id), items:items.map(item => ({dish_id:item.dish_id, quantity:item.quantity}))});
+        cart = {restaurant:null, items:new Map()};
+        notify(`Заказ №${order.id} оформлен`);
+        await navigate('myorders');
+      });
+    };
+  } else {
+    content.innerHTML += `<p>Для оформления заказа добавь адрес доставки.</p>${button('Мои адреса','addresspage',1,true)}`;
+    clicks('addresspage', () => navigate('addresses'));
+  }
+  clicks('remove', (id) => { cart.items.delete(id); return renderCart(); });
+  for (const [action, change] of [['less',-1],['more',1]]) clicks(action, (id) => {
+    const item = cart.items.get(id);
+    item.quantity = Math.min(99, item.quantity + change);
+    if (item.quantity < 1) cart.items.delete(id);
+    return renderCart();
+  });
+}
+
+async function addresses() {
+  const rows = await api('/api/addresses');
+  if (active !== 'addresses') return;
+  content.innerHTML = `<h1>Мои адреса</h1><div class="toolbar">${button('Добавить адрес','newaddress',1,true)}</div>` + table(['Адрес доставки'], rows.map(row => [addressLabel(row)]));
+  clicks('newaddress', () => edit('Добавить адрес', field('Город','city','','required maxlength="100"') + field('Улица','street','','required maxlength="100"') + field('Дом','house_number','','required maxlength="10"') + field('Квартира','apartment','','maxlength="10"'), async (values) => {
+    await api('/api/addresses', 'POST', values);
+    await addresses();
+    notify('Адрес сохранён');
+  }));
+}
+
+const orderCells = (order) => [text(order.id), text(order.restaurant_name), timestamp(order.created_at), tag(order.status), money(order.total_amount)];
+const orderHeads = ['Заказ', 'Ресторан', 'Создан', 'Статус', 'Сумма'];
+async function myOrders() {
+  const rows = await api('/api/orders');
+  if (active === 'myorders') content.innerHTML = '<h1>Мои заказы</h1>' + table(orderHeads, rows.map(orderCells));
+}
+
+async function adminOrders(filters = {}) {
+  const rows = await api(`/api/admin/orders?${fields(filters)}`);
+  if (active !== 'adminorders') return;
+  const choices = option('', 'Все статусы', filters.status ?? '') + Object.keys(statusNames).slice(0,7).map(id => option(id,statusNames[id],filters.status)).join('');
+  const transitions = {CREATED:['CONFIRMED','CANCELLED'], CONFIRMED:['PREPARING','CANCELLED'], PREPARING:['READY','CANCELLED'], READY:['CANCELLED'], DELIVERING:['COMPLETED']};
+  content.innerHTML = `<h1>Заказы</h1><form id="filters" class="toolbar">${field('Номер заказа','order_id',filters.order_id ?? '', 'type="number" min="1"')}${select('Статус','status',choices)}<button type="submit">Найти</button></form>` + table([...orderHeads, 'Действие'], rows.map(row => [...orderCells(row), transitions[row.status] ? button('Изменить статус','editorder',row.id) : '—']));
+  filter(adminOrders);
+  clicks('editorder', (id) => {
+    const order = rows.find(row => row.id === id);
+    edit(`Заказ №${id}`, select('Новый статус','status',transitions[order.status].map(value => option(value,statusNames[value])).join('')), async (data) => {
+      await api(`/api/admin/orders/${id}`,'PATCH',data);
+      await adminOrders(filters);
+      notify('Статус изменён');
+    });
+  });
+}
+
+function filter(callback) {
+  $('#filters').onsubmit = (event) => { event.preventDefault(); submitOnce(event.currentTarget, () => callback(formData(event.target))); };
+}
+
+async function queue() {
+  const [rows,couriers] = await Promise.all([api('/api/admin/queue'),api('/api/admin/couriers')]);
+  if (active !== 'queue') return;
+  content.innerHTML = '<h1>К назначению</h1>' + table(['Заказ','Ресторан','Адрес доставки','Ко времени','Сумма','Действие'], rows.map(row => [text(row.order_id),text(row.restaurant_name),addressLabel(row),timestamp(row.scheduled_for),money(row.total_amount),couriers.length ? button('Назначить','assign',row.order_id,true) : 'Нет свободных курьеров']));
+  clicks('assign', (id) => edit(`Назначить курьера · заказ №${id}`, select('Свободный курьер','courier_id',couriers.map(courier => option(courier.id,`${courier.name} · ${courier.transport}`)).join('')), async (data) => {
+    await api(`/api/admin/queue/${id}/assign`,'POST',{courier_id:Number(data.courier_id)});
+    await queue();
+    notify('Курьер назначен');
+  }, 'Назначить'));
+}
+
+async function adminDishes(filters = {}) {
+  const [locations,categories] = await Promise.all([api('/api/restaurants'),api('/api/admin/categories')]);
+  if (active !== 'dishes') return;
+  if (!locations.length) { content.innerHTML = '<h1>Блюда</h1><p class="empty">Рестораны не найдены</p>'; return; }
+  filters = {restaurant_id:locations[0].id, search:'', ...filters};
+  const rows = await api(`/api/admin/dishes?${fields(filters)}`);
+  if (active !== 'dishes') return;
+  content.innerHTML = `<h1>Блюда</h1><form id="filters" class="toolbar">${select('Ресторан','restaurant_id',locations.map(row=>option(row.id,row.name,filters.restaurant_id)).join(''))}${field('Название блюда','search',filters.search)}<button type="submit">Найти</button>${button('Добавить блюдо','newdish',1,true)}</form>` + table(['Блюдо','Категория','Цена','Доступность','Действия'], rows.map(row => [text(row.dish_name),text(row.category_name),money(row.price),row.is_available ? 'Доступно' : 'Недоступно', `<div class="actions">${button('Изменить','editdish',row.dish_id)}${button('Удалить','deletedish',row.dish_id)}</div>`]));
+  filter(adminDishes);
+  const dishForm = (row) => edit(row ? 'Изменить блюдо' : 'Добавить блюдо',
+    select('Ресторан','restaurant_id',locations.map(location=>option(location.id,location.name,row?.restaurant_id ?? filters.restaurant_id)).join('')) +
+    select('Категория','category_id',categories.map(category=>option(category.id,category.name,row?.category_id)).join('')) +
+    field('Название','name',row?.dish_name,'required maxlength="100"') +
+    `<label>Описание<textarea name="description" maxlength="1000">${text(row?.description ?? '')}</textarea></label>` +
+    field('Цена, BYN','price',row?.price,'required type="number" min="0.01" step="0.01"') +
+    `<label>Доступно<input type="checkbox" name="is_available" ${row?.is_available !== false ? 'checked' : ''}></label>`, async (values) => {
+      await api(row ? `/api/admin/dishes/${row.dish_id}` : '/api/admin/dishes', row ? 'PUT' : 'POST', {...values, restaurant_id:Number(values.restaurant_id), category_id:Number(values.category_id), is_available:values.is_available === 'on'});
+      await adminDishes({...filters,restaurant_id:values.restaurant_id,search:''});
+      notify('Блюдо сохранено');
+    });
+  clicks('newdish', () => dishForm(null));
+  clicks('editdish', (id) => dishForm(rows.find(row=>row.dish_id === id)));
+  clicks('deletedish', (id) => edit('Удалить блюдо?', `<p>${text(rows.find(row=>row.dish_id === id).dish_name)}</p>`, async () => {
+    await api(`/api/admin/dishes/${id}`,'DELETE'); await adminDishes(filters); notify('Блюдо удалено');
+  }, 'Удалить'));
+}
+
+async function adminUsers(filters = {}, offset = 0) {
+  const [roles,rows] = await Promise.all([api('/api/admin/roles'), api(`/api/admin/users?${fields({...filters,offset})}`)]);
+  if (active !== 'users') return;
+  const roleOptions = (selected) => roles.map(row => option(row.id,roleNames[row.name] ?? row.name,selected)).join('');
+  content.innerHTML = `<h1>Пользователи</h1><form id="filters" class="toolbar">${field('Точный логин','login',filters.login ?? '')}${select('Роль','role_id',option('','Все роли',filters.role_id ?? '') + roleOptions(filters.role_id))}<button type="submit">Найти</button>${button('Добавить пользователя','newuser',1,true)}</form>` + table(['Логин','Роль','Статус','Email','Телефон','Действия'], rows.map(row => [text(row.login),text(roleNames[row.role_name] ?? row.role_name),tag(row.status),text(row.email),text(row.phone),row.login === session.login || row.status === 'DELETED' ? '—' : `<div class="actions">${button('Изменить','edituser',row.account_id)}${button('Удалить','deleteuser',row.account_id)}</div>`]));
+  content.innerHTML += `<div class="toolbar">${offset ? button('Назад','page',Math.max(0,offset-50)) : ''}${rows.length === 50 ? button('Дальше','page',offset+50) : ''}</div>`;
+  filter(adminUsers);
+  clicks('page', (value) => adminUsers(filters,value));
+  const userForm = (row) => edit(row ? `Изменить ${row.login}` : 'Добавить пользователя',
+    (row ? '' : field('Логин','login','','required maxlength="50"') + field('Пароль','password','','required minlength="8" maxlength="256" type="password" autocomplete="new-password"')) +
+    field('Email','email',row?.email,'required type="email" maxlength="254"') + field('Телефон','phone',row?.phone,'required maxlength="15"') +
+    select('Роль','role_id',roleOptions(row?.role_id ?? roles.find(role=>role.name === 'customer')?.id)) +
+    field('Фамилия для нового профиля','last_name','','maxlength="100"') + field('Транспорт нового курьера','transport','','maxlength="15"') +
+    (row ? select('Статус','status',option('ACTIVE','Активен',row.status)+option('BLOCKED','Заблокирован',row.status)) : ''), async (data) => {
+      await api(row ? `/api/admin/users/${row.account_id}` : '/api/admin/users', row ? 'PUT' : 'POST', {...data,role_id:Number(data.role_id),last_name:data.last_name.trim() || row?.login || data.login,transport:data.transport.trim() || 'Не указан'});
+      await adminUsers(row ? filters : {login:data.login});
+      notify('Учётная запись сохранена');
+    });
+  clicks('newuser', () => userForm(null));
+  clicks('edituser', (id) => userForm(rows.find(row=>row.account_id === id)));
+  clicks('deleteuser', (id) => edit('Удалить учётную запись?', `<p>${text(rows.find(row=>row.account_id === id).login)} потеряет доступ. Заказы и история действий сохранятся.</p>`, async () => {
+    await api(`/api/admin/users/${id}`,'DELETE'); await adminUsers(filters,offset); notify('Учётная запись удалена');
+  }, 'Удалить'));
+}
+
+async function auditLog(filters = {}) {
+  const rows = await api(`/api/admin/audit?${fields(filters)}`);
+  if (active !== 'audit') return;
+  const actions = option('','Все действия',filters.action ?? '') + Object.entries(actionNames).map(([key,label])=>option(key,label,filters.action)).join('');
+  content.innerHTML = `<h1>Журнал действий</h1><form id="filters" class="toolbar">${field('Логин','login',filters.login ?? '')}${field('Дата с','date_from',filters.date_from ?? '', 'type="date"')}${field('Дата по','date_to',filters.date_to ?? '', 'type="date"')}${select('Действие','action',actions)}<button type="submit">Применить</button>${button('Сбросить','reset',1)}</form>` + table(['Дата и время','Пользователь','Действие','Объект','Описание'], rows.map(row=>[timestamp(row.occurred_at),text(row.login),text(actionNames[row.action_type] ?? row.action_type),text([row.object_type,row.object_id].filter(item=>item != null).join(' ') || '—'),text(row.description)]));
+  filter(auditLog);
+  clicks('reset', () => auditLog());
+}
+
+async function stats() {
+  const rows = await api('/api/admin/stats');
+  if (active !== 'stats') return;
+  content.innerHTML = `<h1>Статистика ресторанов</h1><div class="toolbar"><form id="refresh-stats"><button type="submit">Обновить статистику</button></form></div>` + table(['Ресторан','Завершённые заказы','Общая сумма','Средний чек'], rows.map(row=>[text(row.restaurant_name),text(row.completed_orders),money(row.total_amount),row.average_amount == null ? '—' : money(row.average_amount)]));
+  $('#refresh-stats').onsubmit = (event) => { event.preventDefault(); submitOnce(event.currentTarget, async () => { await api('/api/admin/stats/refresh','POST'); await stats(); notify('Статистика обновлена'); }); };
+}
+
+const screens = {
+  restaurants:{label:'Рестораны',render:restaurants}, cart:{label:'Корзина',render:renderCart}, myorders:{label:'Мои заказы',render:myOrders}, addresses:{label:'Мои адреса',render:addresses},
+  adminorders:{label:'Заказы',render:adminOrders}, queue:{label:'К назначению',render:queue}, dishes:{label:'Блюда',render:adminDishes}, users:{label:'Пользователи',render:adminUsers}, audit:{label:'Журнал действий',render:auditLog}, stats:{label:'Статистика',render:stats},
+  courier:{label:'Профиль',render:() => { content.innerHTML = '<h1>Курьер</h1><p>Назначением доставок управляет администратор.</p>'; }},
+};
+
+run(async () => {
+  try { await signedIn(await api('/api/me')); }
+  catch (error) { if (error.status === 401) showLogin(); else throw error; }
+});

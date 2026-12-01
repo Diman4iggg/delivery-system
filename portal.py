@@ -1,0 +1,476 @@
+from contextlib import contextmanager
+from decimal import Decimal
+from secrets import compare_digest
+from typing import Literal
+
+import psycopg
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field, field_validator
+
+
+def install_portal(app, get_connection, verify_password):
+    api = APIRouter(prefix="/api")
+
+    @contextmanager
+    def database():
+        try:
+            with get_connection() as connection:
+                yield connection
+        except psycopg.IntegrityError as error:
+            raise HTTPException(409, "Запись уже существует, используется или нарушает ограничения базы") from error
+
+    def audit(db, actor, action, entity, identifier, description):
+        db.execute(
+            "INSERT INTO public.audit_log (account_id, action_type, object_type, object_id, description) VALUES (%s, %s, %s, %s, %s)",
+            (actor, action, entity, identifier, description),
+        )
+
+    def current_user(request: Request):
+        account_id = request.session.get("account_id")
+        if account_id is None:
+            raise HTTPException(401, "Войдите в систему")
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            token = request.session.get("csrf", "")
+            if not token or not compare_digest(token.encode(), request.headers.get("X-CSRF-Token", "").encode()):
+                raise HTTPException(403, "Обновите страницу и повторите действие")
+        with database() as db:
+            user = db.execute("""
+                SELECT a.id, a.login, r.name AS role, c.id AS customer_id
+                FROM public.account a JOIN public.role r ON r.id = a.role_id
+                LEFT JOIN public.customer c ON c.account_id = a.id
+                WHERE a.id = %s AND a.status = 'ACTIVE'
+            """, (account_id,)).fetchone()
+        if user is None:
+            request.session.clear()
+            raise HTTPException(401, "Сессия недоступна")
+        return user
+
+    def require_admin(user=Depends(current_user)):
+        if user["role"] != "admin":
+            raise HTTPException(403, "Доступ только для администратора")
+        return user
+
+    def require_customer(user=Depends(current_user)):
+        if user["role"] != "customer" or user["customer_id"] is None:
+            raise HTTPException(403, "Для оформления заказа нужен профиль клиента")
+        return user
+
+    @api.post("/login")
+    def login(data: Credentials, request: Request):
+        from secrets import token_urlsafe
+
+        with database() as db:
+            account = db.execute("""
+                SELECT a.id, a.login, a.password_hash, a.status, r.name AS role
+                FROM public.account a JOIN public.role r ON r.id = a.role_id
+                WHERE a.login = %s
+            """, (data.login,)).fetchone()
+            stored = account["password_hash"] if account else DUMMY_HASH
+            password_ok = verify_password(data.password, stored)
+            if not account or not password_ok or account["status"] != "ACTIVE":
+                raise HTTPException(401, "Неверный логин или пароль")
+            audit(db, account["id"], "LOGIN", "account", account["id"], "Успешная авторизация")
+        request.session.clear()
+        request.session.update(account_id=account["id"], csrf=token_urlsafe(32))
+        return {"login": account["login"], "role": account["role"], "csrf": request.session["csrf"]}
+
+    @api.get("/me")
+    def me(request: Request, user=Depends(current_user)):
+        return {"login": user["login"], "role": user["role"], "csrf": request.session["csrf"]}
+
+    @api.post("/logout")
+    def logout(request: Request, user=Depends(current_user)):
+        request.session.clear()
+        return {"ok": True}
+
+    @api.get("/restaurants")
+    def restaurants(user=Depends(current_user)):
+        with database() as db:
+            return db.execute("""
+                SELECT id, name, city, street, house_number, status
+                FROM public.restaurant ORDER BY name, id
+            """).fetchall()
+
+    @api.get("/addresses")
+    def addresses(user=Depends(require_customer)):
+        with database() as db:
+            return db.execute("""
+                SELECT id, city, street, house_number, apartment
+                FROM public.delivery_address WHERE customer_id = %s ORDER BY id
+            """, (user["customer_id"],)).fetchall()
+
+    @api.post("/addresses", status_code=201)
+    def add_address(data: AddressInput, user=Depends(require_customer)):
+        with database() as db:
+            row = db.execute("""
+                INSERT INTO public.delivery_address (customer_id, city, street, house_number, apartment)
+                VALUES (%s, %s, %s, %s, %s) RETURNING id
+            """, (user["customer_id"], data.city, data.street, data.house_number, data.apartment)).fetchone()
+            audit(db, user["id"], "CREATE", "delivery_address", row["id"], "Добавлен адрес доставки")
+            return row
+
+    @api.get("/orders")
+    def orders(user=Depends(require_customer)):
+        with database() as db:
+            return db.execute("""
+                SELECT o.id, r.name AS restaurant_name, o.status, o.total_amount, o.created_at
+                FROM public.food_order o JOIN public.restaurant r ON r.id = o.restaurant_id
+                JOIN public.delivery_address a ON a.id = o.address_id
+                WHERE a.customer_id = %s ORDER BY o.created_at DESC, o.id DESC LIMIT 100
+            """, (user["customer_id"],)).fetchall()
+
+    @api.post("/orders", status_code=201)
+    def place_order(data: OrderInput, user=Depends(require_customer)):
+        quantities = {item.dish_id: item.quantity for item in data.items}
+        if len(quantities) != len(data.items):
+            raise HTTPException(422, "Каждое блюдо должно присутствовать в заказе один раз")
+        with database() as db:
+            address = db.execute("SELECT id FROM public.delivery_address WHERE id = %s AND customer_id = %s FOR SHARE", (data.address_id, user["customer_id"])).fetchone()
+            if not address:
+                raise HTTPException(404, "Адрес доставки не найден")
+            restaurant = db.execute("SELECT status FROM public.restaurant WHERE id = %s FOR SHARE", (data.restaurant_id,)).fetchone()
+            if not restaurant or restaurant["status"] != "OPEN":
+                raise HTTPException(409, "Ресторан сейчас не принимает заказы")
+            dishes = db.execute("""
+                SELECT id, price FROM public.dish
+                WHERE restaurant_id = %s AND is_available AND id = ANY(%s)
+                ORDER BY id FOR SHARE
+            """, (data.restaurant_id, list(quantities))).fetchall()
+            if len(dishes) != len(quantities):
+                raise HTTPException(409, "Некоторые блюда больше недоступны")
+            total = sum(dish["price"] * quantities[dish["id"]] for dish in dishes)
+            if total > Decimal("99999999.99"):
+                raise HTTPException(422, "Сумма заказа превышает допустимую")
+            order = db.execute("""
+                INSERT INTO public.food_order (restaurant_id, address_id, total_amount, comment)
+                VALUES (%s, %s, %s, %s) RETURNING id, total_amount, status
+            """, (data.restaurant_id, data.address_id, total, data.comment)).fetchone()
+            with db.cursor() as cursor:
+                cursor.executemany("INSERT INTO public.order_item (order_id, dish_id, quantity, unit_price) VALUES (%s, %s, %s, %s)", [
+                    (order["id"], dish["id"], quantities[dish["id"]], dish["price"]) for dish in dishes
+                ])
+            audit(db, user["id"], "CREATE", "food_order", order["id"], "Создан заказ")
+            return order
+
+    @api.get("/admin/categories")
+    def categories(user=Depends(require_admin)):
+        with database() as db:
+            return db.execute("SELECT id, name FROM public.dish_category ORDER BY name").fetchall()
+
+    @api.get("/admin/dishes")
+    def dishes(restaurant_id: int, search: str = "", user=Depends(require_admin)):
+        with database() as db:
+            return db.execute("""
+                SELECT * FROM public.v_menu_items
+                WHERE restaurant_id = %s AND strpos(lower(dish_name), lower(%s)) > 0
+                ORDER BY category_name, dish_name, dish_id LIMIT 200
+            """, (restaurant_id, search)).fetchall() if search else db.execute("""
+                SELECT * FROM public.v_menu_items WHERE restaurant_id = %s
+                ORDER BY category_name, dish_name, dish_id LIMIT 200
+            """, (restaurant_id,)).fetchall()
+
+    @api.post("/admin/dishes", status_code=201)
+    def create_dish(data: DishInput, user=Depends(require_admin)):
+        with database() as db:
+            row = db.execute("""
+                INSERT INTO public.dish (restaurant_id, category_id, name, description, price, is_available)
+                VALUES (%s, %s, %s, %s, %s, %s) RETURNING id
+            """, data.values()).fetchone()
+            audit(db, user["id"], "CREATE", "dish", row["id"], f"Добавлено блюдо «{data.name}»")
+            return row
+
+    @api.put("/admin/dishes/{dish_id}")
+    def update_dish(dish_id: int, data: DishInput, user=Depends(require_admin)):
+        with database() as db:
+            row = db.execute("""
+                UPDATE public.dish SET restaurant_id = %s, category_id = %s, name = %s,
+                    description = %s, price = %s, is_available = %s WHERE id = %s RETURNING id
+            """, (*data.values(), dish_id)).fetchone()
+            if not row:
+                raise HTTPException(404, "Блюдо не найдено")
+            audit(db, user["id"], "UPDATE", "dish", dish_id, f"Изменено блюдо «{data.name}»")
+            return row
+
+    @api.delete("/admin/dishes/{dish_id}")
+    def delete_dish(dish_id: int, user=Depends(require_admin)):
+        with database() as db:
+            row = db.execute("DELETE FROM public.dish WHERE id = %s RETURNING name", (dish_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "Блюдо не найдено")
+            audit(db, user["id"], "DELETE", "dish", dish_id, f"Удалено блюдо «{row['name']}»")
+            return {"ok": True}
+
+    @api.get("/admin/roles")
+    def roles(user=Depends(require_admin)):
+        with database() as db:
+            return db.execute("SELECT id, name FROM public.role ORDER BY id").fetchall()
+
+    @api.get("/admin/users")
+    def users(login: str | None = None, role_id: int | None = None, offset: int = 0, user=Depends(require_admin)):
+        clauses, values = [], []
+        if login:
+            clauses.append("login = %s")
+            values.append(login)
+        if role_id is not None:
+            clauses.append("role_id = %s")
+            values.append(role_id)
+        predicate = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with database() as db:
+            return db.execute("SELECT * FROM public.v_users_with_roles" + predicate + " ORDER BY account_id LIMIT 50 OFFSET %s", (*values, max(0, offset))).fetchall()
+
+    @api.post("/admin/users", status_code=201)
+    def create_user(data: AccountCreate, user=Depends(require_admin)):
+        with database() as db:
+            role = db.execute("SELECT name FROM public.role WHERE id = %s", (data.role_id,)).fetchone()
+            if not role:
+                raise HTTPException(422, "Роль не найдена")
+            row = db.execute("""
+                INSERT INTO public.account (login, email, phone, role_id, password_hash)
+                VALUES (%s, %s, %s, %s, %s) RETURNING id
+            """, (data.login, data.email, data.phone, data.role_id, hash_password(data.password))).fetchone()
+            ensure_profile(db, row["id"], role["name"], data.last_name, data.transport)
+            audit(db, user["id"], "CREATE", "account", row["id"], f"Создана учётная запись {data.login}")
+            return row
+
+    @api.put("/admin/users/{account_id}")
+    def update_user(account_id: int, data: AccountEdit, user=Depends(require_admin)):
+        if account_id == user["id"]:
+            raise HTTPException(409, "Текущую учётную запись нельзя изменить через эту форму")
+        with database() as db:
+            role = db.execute("SELECT name FROM public.role WHERE id = %s", (data.role_id,)).fetchone()
+            if not role:
+                raise HTTPException(422, "Роль не найдена")
+            row = db.execute("""
+                UPDATE public.account SET email = %s, phone = %s, role_id = %s, status = %s
+                WHERE id = %s AND status <> 'DELETED' RETURNING id, login
+            """, (data.email, data.phone, data.role_id, data.status, account_id)).fetchone()
+            if not row:
+                raise HTTPException(404, "Учётная запись не найдена")
+            ensure_profile(db, account_id, role["name"], data.last_name, data.transport)
+            audit(db, user["id"], "UPDATE", "account", account_id, f"Изменена учётная запись {row['login']}")
+            return row
+
+    @api.delete("/admin/users/{account_id}")
+    def remove_user(account_id: int, user=Depends(require_admin)):
+        if account_id == user["id"]:
+            raise HTTPException(409, "Нельзя удалить свою учётную запись")
+        with database() as db:
+            row = db.execute("UPDATE public.account SET status = 'DELETED' WHERE id = %s AND status <> 'DELETED' RETURNING login", (account_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "Учётная запись не найдена")
+            audit(db, user["id"], "DELETE", "account", account_id, f"Удалена учётная запись {row['login']}")
+            return {"ok": True}
+
+    @api.get("/admin/queue")
+    def dispatch_queue(user=Depends(require_admin)):
+        with database() as db:
+            return db.execute("SELECT * FROM public.v_dispatch_queue ORDER BY scheduled_for NULLS LAST, order_id LIMIT 200").fetchall()
+
+    @api.get("/admin/orders")
+    def admin_orders(status: OrderStatus | None = None, order_id: int | None = None, user=Depends(require_admin)):
+        with database() as db:
+            return db.execute("""
+                SELECT o.id, r.name AS restaurant_name, o.status, o.total_amount, o.created_at
+                FROM public.food_order o JOIN public.restaurant r ON r.id = o.restaurant_id
+                WHERE (%s::int IS NULL OR o.id = %s) AND
+                      (%s::public.food_order_status IS NULL OR o.status = %s)
+                ORDER BY o.created_at DESC, o.id DESC LIMIT 100
+            """, (order_id, order_id, status, status)).fetchall()
+
+    @api.patch("/admin/orders/{order_id}")
+    def update_order(order_id: int, data: OrderUpdate, user=Depends(require_admin)):
+        with database() as db:
+            order = db.execute("SELECT status FROM public.food_order WHERE id = %s FOR UPDATE", (order_id,)).fetchone()
+            if not order:
+                raise HTTPException(404, "Заказ не найден")
+            previous = order["status"]
+            transitions = {"CREATED": {"CONFIRMED", "CANCELLED"}, "CONFIRMED": {"PREPARING", "CANCELLED"},
+                           "PREPARING": {"READY", "CANCELLED"}, "READY": {"CANCELLED"}, "DELIVERING": {"COMPLETED"}}
+            if data.status not in transitions.get(previous, set()):
+                raise HTTPException(409, "Такой переход статуса недоступен")
+            if data.status == "COMPLETED":
+                delivery = db.execute("""
+                    UPDATE public.delivery SET delivery_status = 'DELIVERED',
+                        picked_up_at = COALESCE(picked_up_at, LOCALTIMESTAMP), delivered_at = LOCALTIMESTAMP
+                    WHERE order_id = %s AND delivery_status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')
+                    RETURNING id, courier_id
+                """, (order_id,)).fetchone()
+                if not delivery:
+                    raise HTTPException(409, "У заказа нет действующей доставки")
+                db.execute("UPDATE public.courier SET availability_status = 'AVAILABLE' WHERE id = %s AND availability_status = 'BUSY'", (delivery["courier_id"],))
+                audit(db, user["id"], "UPDATE", "delivery", delivery["id"], "Доставка завершена")
+            db.execute("UPDATE public.food_order SET status = %s WHERE id = %s", (data.status, order_id))
+            audit(db, user["id"], "UPDATE", "food_order", order_id, f"Статус заказа: {previous} → {data.status}")
+            return {"id": order_id, "status": data.status}
+
+    @api.get("/admin/couriers")
+    def available_couriers(user=Depends(require_admin)):
+        with database() as db:
+            return db.execute("""
+                SELECT c.id, concat_ws(' ', c.last_name, c.first_name) AS name, c.transport
+                FROM public.courier c JOIN public.account a ON a.id = c.account_id
+                JOIN public.role r ON r.id = a.role_id
+                WHERE c.availability_status = 'AVAILABLE' AND a.status = 'ACTIVE' AND r.name = 'courier'
+                ORDER BY c.last_name, c.id
+            """).fetchall()
+
+    @api.post("/admin/queue/{order_id}/assign")
+    def assign_delivery(order_id: int, data: Assignment, user=Depends(require_admin)):
+        with database() as db:
+            order = db.execute("SELECT status FROM public.food_order WHERE id = %s FOR UPDATE", (order_id,)).fetchone()
+            if not order or order["status"] != "READY":
+                raise HTTPException(409, "Заказ больше не доступен для назначения")
+            courier = db.execute("""
+                UPDATE public.courier c SET availability_status = 'BUSY'
+                FROM public.account a JOIN public.role r ON r.id = a.role_id
+                WHERE c.id = %s AND c.account_id = a.id AND c.availability_status = 'AVAILABLE'
+                  AND a.status = 'ACTIVE' AND r.name = 'courier' RETURNING c.id
+            """, (data.courier_id,)).fetchone()
+            if not courier:
+                raise HTTPException(409, "Курьер больше не доступен")
+            delivery = db.execute("""
+                INSERT INTO public.delivery AS d (order_id, courier_id) VALUES (%s, %s)
+                ON CONFLICT (order_id) DO UPDATE SET courier_id = EXCLUDED.courier_id,
+                    assigned_at = LOCALTIMESTAMP, picked_up_at = NULL, delivered_at = NULL,
+                    delivery_status = 'ASSIGNED'
+                WHERE d.delivery_status = 'CANCELLED' RETURNING id
+            """, (order_id, data.courier_id)).fetchone()
+            if not delivery:
+                raise HTTPException(409, "У заказа уже есть действующая доставка")
+            db.execute("UPDATE public.food_order SET status = 'DELIVERING' WHERE id = %s", (order_id,))
+            audit(db, user["id"], "ASSIGN", "delivery", delivery["id"], f"К заказу №{order_id} назначен курьер №{data.courier_id}")
+            return delivery
+
+    @api.get("/admin/audit")
+    def audit_entries(login: str | None = None, date_from: str | None = None, date_to: str | None = None, action: str | None = None, user=Depends(require_admin)):
+        from datetime import date
+
+        clauses, values = [], []
+        if login:
+            clauses.append("al.account_id = (SELECT id FROM public.account WHERE login = %s)")
+            values.append(login)
+        try:
+            if date_from:
+                clauses.append("al.occurred_at >= %s::date")
+                values.append(date.fromisoformat(date_from))
+            if date_to:
+                clauses.append("al.occurred_at < %s::date + INTERVAL '1 day'")
+                values.append(date.fromisoformat(date_to))
+        except ValueError as error:
+            raise HTTPException(422, "Некорректная дата") from error
+        if date_from and date_to and date_from > date_to:
+            raise HTTPException(422, "Начало периода позже его окончания")
+        if action:
+            clauses.append("al.action_type = %s")
+            values.append(action)
+        predicate = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with database() as db:
+            return db.execute("""
+                SELECT al.id, al.occurred_at, a.login, al.action_type, al.object_type, al.object_id, al.description
+                FROM public.audit_log al LEFT JOIN public.account a ON a.id = al.account_id
+            """ + predicate + " ORDER BY al.occurred_at DESC, al.id DESC LIMIT 100", values).fetchall()
+
+    @api.get("/admin/stats")
+    def stats(user=Depends(require_admin)):
+        with database() as db:
+            return db.execute("SELECT * FROM public.mv_restaurant_order_stats ORDER BY completed_orders DESC, restaurant_id").fetchall()
+
+    @api.post("/admin/stats/refresh")
+    def refresh_stats(user=Depends(require_admin)):
+        with database() as db:
+            db.execute("REFRESH MATERIALIZED VIEW public.mv_restaurant_order_stats")
+            audit(db, user["id"], "REFRESH", "statistics", None, "Обновлена статистика ресторанов")
+        return {"ok": True}
+
+    app.include_router(api)
+
+
+def hash_password(password):
+    from base64 import b64encode
+    from hashlib import pbkdf2_hmac
+    from secrets import token_hex
+
+    salt = token_hex(16)
+    digest = pbkdf2_hmac("sha256", password.encode(), salt.encode(), 600_000)
+    return f"pbkdf2_sha256$600000${salt}${b64encode(digest).decode('ascii')}"
+
+
+DUMMY_HASH = hash_password("unused authentication timing placeholder")
+
+
+def ensure_profile(db, account_id, role, last_name, transport):
+    if role == "customer":
+        db.execute("INSERT INTO public.customer (account_id, last_name) VALUES (%s, %s) ON CONFLICT (account_id) DO NOTHING", (account_id, last_name))
+    if role == "courier":
+        db.execute("INSERT INTO public.courier (account_id, last_name, transport) VALUES (%s, %s, %s) ON CONFLICT (account_id) DO NOTHING", (account_id, last_name, transport))
+
+
+class Credentials(BaseModel):
+    login: str = Field(min_length=1, max_length=50)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class AddressInput(BaseModel):
+    city: str = Field(min_length=1, max_length=100)
+    street: str = Field(min_length=1, max_length=100)
+    house_number: str = Field(min_length=1, max_length=10)
+    apartment: str | None = Field(default=None, max_length=10)
+
+
+class OrderItem(BaseModel):
+    dish_id: int = Field(gt=0)
+    quantity: int = Field(gt=0, le=99)
+
+
+class OrderInput(BaseModel):
+    restaurant_id: int = Field(gt=0)
+    address_id: int = Field(gt=0)
+    items: list[OrderItem] = Field(min_length=1, max_length=50)
+    comment: str | None = Field(default=None, max_length=500)
+
+
+class DishInput(BaseModel):
+    restaurant_id: int = Field(gt=0)
+    category_id: int = Field(gt=0)
+    name: str = Field(min_length=1, max_length=100)
+    description: str | None = Field(default=None, max_length=1000)
+    price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+    is_available: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value):
+        if not value.strip():
+            raise ValueError("Введите название блюда")
+        return value.strip()
+
+    def values(self):
+        return self.restaurant_id, self.category_id, self.name, self.description, self.price, self.is_available
+
+
+class AccountDetails(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    phone: str = Field(min_length=3, max_length=15)
+    role_id: int = Field(gt=0)
+    last_name: str = Field(min_length=1, max_length=100)
+    transport: str = Field(default="Не указан", min_length=1, max_length=15)
+
+
+class AccountCreate(AccountDetails):
+    login: str = Field(min_length=1, max_length=50)
+    password: str = Field(min_length=8, max_length=256)
+
+
+class AccountEdit(AccountDetails):
+    status: Literal["ACTIVE", "BLOCKED"]
+
+
+OrderStatus = Literal["CREATED", "CONFIRMED", "PREPARING", "READY", "DELIVERING", "COMPLETED", "CANCELLED"]
+
+
+class OrderUpdate(BaseModel):
+    status: OrderStatus
+
+
+class Assignment(BaseModel):
+    courier_id: int = Field(gt=0)
