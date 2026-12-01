@@ -5,7 +5,10 @@ from typing import Literal
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
+
+from dish_photos import decode_photo, save_photo
 
 
 def install_portal(app, get_connection, verify_password):
@@ -161,26 +164,40 @@ def install_portal(app, get_connection, verify_password):
     def dishes(restaurant_id: int, search: str = "", user=Depends(require_admin)):
         with database() as db:
             return db.execute("""
-                SELECT * FROM public.v_menu_items
-                WHERE restaurant_id = %s AND strpos(lower(dish_name), lower(%s)) > 0
+                SELECT menu.*, EXISTS (
+                    SELECT 1 FROM public.dish_image WHERE dish_id = menu.dish_id
+                ) AS has_image
+                FROM public.v_menu_items AS menu
+                WHERE restaurant_id = %s AND (%s = '' OR strpos(lower(dish_name), lower(%s)) > 0)
                 ORDER BY category_name, dish_name, dish_id LIMIT 200
-            """, (restaurant_id, search)).fetchall() if search else db.execute("""
-                SELECT * FROM public.v_menu_items WHERE restaurant_id = %s
-                ORDER BY category_name, dish_name, dish_id LIMIT 200
-            """, (restaurant_id,)).fetchall()
+            """, (restaurant_id, search, search)).fetchall()
+
+    @api.get("/dishes/{dish_id}/image")
+    def dish_image(dish_id: int):
+        with database() as db:
+            row = db.execute("SELECT image_data FROM public.dish_image WHERE dish_id = %s", (dish_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "У блюда нет фотографии")
+        return Response(content=bytes(row["image_data"]), media_type="image/jpeg",
+                        headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
 
     @api.post("/admin/dishes", status_code=201)
     def create_dish(data: DishInput, user=Depends(require_admin)):
+        photo = decode_photo(data.image_base64)
         with database() as db:
             row = db.execute("""
                 INSERT INTO public.dish (restaurant_id, category_id, name, description, price, is_available)
                 VALUES (%s, %s, %s, %s, %s, %s) RETURNING id
             """, data.values()).fetchone()
+            save_photo(db, row["id"], photo, remove=False)
             audit(db, user["id"], "CREATE", "dish", row["id"], f"Добавлено блюдо «{data.name}»")
             return row
 
     @api.put("/admin/dishes/{dish_id}")
     def update_dish(dish_id: int, data: DishInput, user=Depends(require_admin)):
+        photo = decode_photo(data.image_base64)
+        if photo and data.remove_image:
+            raise HTTPException(422, "Выбери замену или удаление фотографии")
         with database() as db:
             row = db.execute("""
                 UPDATE public.dish SET restaurant_id = %s, category_id = %s, name = %s,
@@ -188,6 +205,7 @@ def install_portal(app, get_connection, verify_password):
             """, (*data.values(), dish_id)).fetchone()
             if not row:
                 raise HTTPException(404, "Блюдо не найдено")
+            save_photo(db, dish_id, photo, remove=data.remove_image)
             audit(db, user["id"], "UPDATE", "dish", dish_id, f"Изменено блюдо «{data.name}»")
             return row
 
@@ -228,9 +246,16 @@ def install_portal(app, get_connection, verify_password):
                 INSERT INTO public.account (login, email, phone, role_id, password_hash)
                 VALUES (%s, %s, %s, %s, %s) RETURNING id
             """, (data.login, data.email, data.phone, data.role_id, hash_password(data.password))).fetchone()
-            ensure_profile(db, row["id"], role["name"], data.last_name, data.transport)
+            save_profile(db, row["id"], role["name"], data)
             audit(db, user["id"], "CREATE", "account", row["id"], f"Создана учётная запись {data.login}")
             return row
+
+    @api.get("/admin/users/{account_id}")
+    def user_profiles(account_id: int, user=Depends(require_admin)):
+        with database() as db:
+            customer = db.execute("SELECT last_name, first_name, patronymic FROM public.customer WHERE account_id = %s", (account_id,)).fetchone()
+            courier = db.execute("SELECT last_name, first_name, patronymic, transport FROM public.courier WHERE account_id = %s", (account_id,)).fetchone()
+        return {"customer": customer, "courier": courier}
 
     @api.put("/admin/users/{account_id}")
     def update_user(account_id: int, data: AccountEdit, user=Depends(require_admin)):
@@ -246,7 +271,7 @@ def install_portal(app, get_connection, verify_password):
             """, (data.email, data.phone, data.role_id, data.status, account_id)).fetchone()
             if not row:
                 raise HTTPException(404, "Учётная запись не найдена")
-            ensure_profile(db, account_id, role["name"], data.last_name, data.transport)
+            save_profile(db, account_id, role["name"], data)
             audit(db, user["id"], "UPDATE", "account", account_id, f"Изменена учётная запись {row['login']}")
             return row
 
@@ -398,11 +423,27 @@ def hash_password(password):
 DUMMY_HASH = hash_password("unused authentication timing placeholder")
 
 
-def ensure_profile(db, account_id, role, last_name, transport):
+def save_profile(db, account_id, role, data):
+    if role not in {"customer", "courier"}:
+        return
+    if not data.last_name:
+        raise HTTPException(422, "Укажи фамилию")
+    name = (account_id, data.last_name, data.first_name, data.patronymic)
     if role == "customer":
-        db.execute("INSERT INTO public.customer (account_id, last_name) VALUES (%s, %s) ON CONFLICT (account_id) DO NOTHING", (account_id, last_name))
-    if role == "courier":
-        db.execute("INSERT INTO public.courier (account_id, last_name, transport) VALUES (%s, %s, %s) ON CONFLICT (account_id) DO NOTHING", (account_id, last_name, transport))
+        db.execute("""
+            INSERT INTO public.customer (account_id, last_name, first_name, patronymic) VALUES (%s, %s, %s, %s)
+            ON CONFLICT (account_id) DO UPDATE SET last_name = EXCLUDED.last_name,
+                first_name = EXCLUDED.first_name, patronymic = EXCLUDED.patronymic
+        """, name)
+        return
+    if data.transport not in {"car", "bicycle", "scooter", "on_foot"}:
+        raise HTTPException(422, "Выбери способ доставки курьера")
+    db.execute("""
+        INSERT INTO public.courier (account_id, last_name, first_name, patronymic, transport)
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (account_id) DO UPDATE SET last_name = EXCLUDED.last_name,
+            first_name = EXCLUDED.first_name, patronymic = EXCLUDED.patronymic, transport = EXCLUDED.transport
+    """, (*name, data.transport))
 
 
 class Credentials(BaseModel):
@@ -436,6 +477,8 @@ class DishInput(BaseModel):
     description: str | None = Field(default=None, max_length=1000)
     price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
     is_available: bool = True
+    image_base64: str | None = Field(default=None, max_length=2_796_204)
+    remove_image: bool = False
 
     @field_validator("name")
     @classmethod
@@ -452,8 +495,15 @@ class AccountDetails(BaseModel):
     email: str = Field(min_length=3, max_length=254)
     phone: str = Field(min_length=3, max_length=15)
     role_id: int = Field(gt=0)
-    last_name: str = Field(min_length=1, max_length=100)
-    transport: str = Field(default="Не указан", min_length=1, max_length=15)
+    last_name: str | None = Field(default=None, max_length=100)
+    first_name: str | None = Field(default=None, max_length=100)
+    patronymic: str | None = Field(default=None, max_length=100)
+    transport: str | None = Field(default=None, max_length=15)
+
+    @field_validator("last_name", "first_name", "patronymic", "transport")
+    @classmethod
+    def clean_profile_text(cls, value):
+        return (value.strip() or None) if value else None
 
 
 class AccountCreate(AccountDetails):

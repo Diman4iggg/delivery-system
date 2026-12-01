@@ -61,8 +61,9 @@ def get_menu(restaurant_id: int):
     with get_connection() as connection:
         return connection.execute(
             """
-            SELECT dish_id, dish_name, category_name, description, price
-            FROM public.v_menu_items
+            SELECT dish_id, dish_name, category_name, description, price,
+                   EXISTS (SELECT 1 FROM public.dish_image WHERE dish_id = menu.dish_id) AS has_image
+            FROM public.v_menu_items AS menu
             WHERE restaurant_id = %s AND is_available = TRUE
             ORDER BY category_name, dish_name, dish_id
             """,

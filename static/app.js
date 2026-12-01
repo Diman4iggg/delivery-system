@@ -8,6 +8,23 @@ const timestamp = (value) => value ? text(value.replace('T', ' ').slice(0, 16)) 
 const statusNames = {CREATED:'Новый', CONFIRMED:'Подтверждён', PREPARING:'Готовится', READY:'Готов', DELIVERING:'В пути', COMPLETED:'Завершён', CANCELLED:'Отменён', ACTIVE:'Активен', BLOCKED:'Заблокирован', DELETED:'Удалён'};
 const roleNames = {admin:'Администратор', customer:'Клиент', courier:'Курьер'};
 const actionNames = {LOGIN:'Вход', CREATE:'Добавление', UPDATE:'Изменение', DELETE:'Удаление', ASSIGN:'Назначение', REFRESH:'Пересчёт'};
+const transportNames = {car:'Автомобиль', bicycle:'Велосипед', scooter:'Скутер', on_foot:'Пешком'};
+const iconPaths = {
+  orders:'M8 4H5a1 1 0 0 0-1 1v15h16V5a1 1 0 0 0-1-1h-3 M8 3h8v4H8z M8 12h8 M8 16h6',
+  queue:'M3 7h12v10H3z M15 11h3l3 3v3h-6 M7 19h.01 M17 19h.01 M7 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M17 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4',
+  dishes:'M3 17h18 M5 15a7 7 0 0 1 14 0 M12 6v2 M2 20h20',
+  users:'M14 8a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M4 20v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2 M18 5a3 3 0 0 1 0 6 M21 20v-2a4 4 0 0 0-2-3.5',
+  audit:'M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7',
+  stats:'M4 4v16h16 M9 16v-4 M13 16V8 M17 16V5',
+  restaurants:'M4 10v10h16V10 M3 10l2-6h14l2 6 M3 10c0 3 4 3 4 0 0 3 5 3 5 0 0 3 5 3 5 0 0 3 4 3 4 0 M10 20v-5h4v5',
+  cart:'M2 4h3l2 11h12l2-8H6 M9 20h.01 M18 20h.01',
+  address:'M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 1 1 16 0 M15 10a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  profile:'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2',
+  logout:'M10 17l5-5-5-5 M15 12H3 M10 4h10v16H10',
+};
+const icon = (name) => `<svg class="rail-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="${iconPaths[name]}"/></svg>`;
+$('#profile-icon').innerHTML = icon('profile');
+$('#logout').innerHTML = `${icon('logout')}<span class="rail-label">Выйти</span>`;
 let session;
 let cart = {restaurant: null, items: new Map()};
 let active;
@@ -65,12 +82,26 @@ const table = (heads, rows) => rows.length ? `<div class="table-box"><table><the
 const formData = (form) => Object.fromEntries(new FormData(form));
 const fields = (values) => new URLSearchParams(Object.entries(values).filter(([, value]) => value !== '')).toString();
 
-function edit(title, body, save, buttonText = 'Сохранить') {
-  editor.innerHTML = `<h2>${text(title)}</h2>${body}<div class="actions"><button type="submit">${text(buttonText)}</button><button type="button" id="cancel-editor" class="secondary">Отмена</button></div>`;
+function edit(title, body, save, buttonText = 'Сохранить', presentation = 'modal') {
+  dialog.classList.toggle('drawer', presentation === 'drawer');
+  dialog.setAttribute('aria-labelledby','editor-title');
+  editor.innerHTML = `<h2 id="editor-title">${text(title)}</h2>${body}<p id="editor-error" class="form-error" role="alert" hidden></p><div class="actions"><button type="submit">${text(buttonText)}</button><button type="button" id="cancel-editor" class="secondary">Отмена</button></div>`;
   $('#cancel-editor').onclick = () => dialog.close();
   editor.onsubmit = (event) => {
     event.preventDefault();
-    submitOnce(editor, async () => { await save(formData(editor)); dialog.close(); });
+    submitOnce(editor, async () => {
+      const errorMessage = $('#editor-error');
+      errorMessage.hidden = true;
+      try {
+        await save(formData(editor));
+        dialog.close();
+      } catch (error) {
+        if (error.status === 401) throw error;
+        errorMessage.textContent = error.message;
+        errorMessage.hidden = false;
+        errorMessage.scrollIntoView({block:'nearest'});
+      }
+    });
   };
   dialog.showModal();
 }
@@ -107,9 +138,15 @@ async function signedIn(account) {
   session = account;
   $('#login-screen').hidden = true;
   $('#workspace').hidden = false;
-  $('#identity').textContent = `${account.login} · ${roleNames[account.role] ?? account.role}`;
+  const roleLabel = roleNames[account.role] ?? account.role;
+  $('#identity').textContent = account.login;
+  $('#identity-role').textContent = roleLabel;
+  $('#profile-badge').title = account.login + ' · ' + roleLabel;
   const sections = account.role === 'admin' ? ['adminorders','queue','dishes','users','audit','stats'] : account.role === 'customer' ? ['restaurants','cart','myorders','addresses'] : ['courier'];
-  $('#nav').innerHTML = sections.map(section => button(screens[section].label, 'section', section)).join('');
+  $('#nav').innerHTML = sections.map(section => {
+    const {label, graphic} = screens[section];
+    return `<button type="button" class="rail-action" data-section="${section}" title="${label}" aria-label="${label}">${icon(graphic)}<span class="rail-label">${label}</span></button>`;
+  }).join('');
   $('#nav').querySelectorAll('button').forEach(element => { element.onclick = () => run(() => navigate(element.dataset.section)); });
   await navigate(sections[0]);
 }
@@ -135,7 +172,7 @@ async function restaurants() {
 async function menu(restaurant) {
   const dishes = await api(`/restaurants/${restaurant.id}/menu`);
   if (active !== 'restaurants') return;
-  content.innerHTML = `<div class="toolbar">${button('К ресторанам','back',1)}${button('Открыть корзину','gocart',1)}</div><h1>${text(restaurant.name)}</h1>` + table(['Блюдо', 'Категория', 'Цена', ''], dishes.map(dish => [`<strong>${text(dish.dish_name)}</strong><br><small>${text(dish.description)}</small>`, text(dish.category_name), money(dish.price), button('Добавить', 'add', dish.dish_id)]));
+  content.innerHTML = `<div class="toolbar">${button('К ресторанам','back',1)}${button('Открыть корзину','gocart',1)}</div><h1>${text(restaurant.name)}</h1>` + table(['Блюдо', 'Категория', 'Цена', ''], dishes.map(dish => [`<div class="dish-cell">${dishPhoto(dish)}<div><strong>${text(dish.dish_name)}</strong><br><small>${text(dish.description)}</small></div></div>`, text(dish.category_name), money(dish.price), button('Добавить', 'add', dish.dish_id)]));
   clicks('back', restaurants);
   clicks('gocart', () => navigate('cart'));
   clicks('add', (id) => {
@@ -240,7 +277,7 @@ async function adminDishes(filters = {}) {
   filters = {restaurant_id:locations[0].id, search:'', ...filters};
   const rows = await api(`/api/admin/dishes?${fields(filters)}`);
   if (active !== 'dishes') return;
-  content.innerHTML = `<h1>Блюда</h1><form id="filters" class="toolbar">${select('Ресторан','restaurant_id',locations.map(row=>option(row.id,row.name,filters.restaurant_id)).join(''))}${field('Название блюда','search',filters.search)}<button type="submit">Найти</button>${button('Добавить блюдо','newdish',1,true)}</form>` + table(['Блюдо','Категория','Цена','Доступность','Действия'], rows.map(row => [text(row.dish_name),text(row.category_name),money(row.price),row.is_available ? 'Доступно' : 'Недоступно', `<div class="actions">${button('Изменить','editdish',row.dish_id)}${button('Удалить','deletedish',row.dish_id)}</div>`]));
+  content.innerHTML = `<h1>Блюда</h1><form id="filters" class="toolbar">${select('Ресторан','restaurant_id',locations.map(row=>option(row.id,row.name,filters.restaurant_id)).join(''))}${field('Название блюда','search',filters.search)}<button type="submit">Найти</button>${button('Добавить блюдо','newdish',1,true)}</form>` + table(['Блюдо','Категория','Цена','Доступность','Действия'], rows.map(row => [`<div class="dish-cell">${dishPhoto(row)}${text(row.dish_name)}</div>`,text(row.category_name),money(row.price),row.is_available ? 'Доступно' : 'Недоступно', `<div class="actions">${button('Изменить','editdish',row.dish_id)}${button('Удалить','deletedish',row.dish_id)}</div>`]));
   filter(adminDishes);
   const dishForm = (row) => edit(row ? 'Изменить блюдо' : 'Добавить блюдо',
     select('Ресторан','restaurant_id',locations.map(location=>option(location.id,location.name,row?.restaurant_id ?? filters.restaurant_id)).join('')) +
@@ -248,16 +285,33 @@ async function adminDishes(filters = {}) {
     field('Название','name',row?.dish_name,'required maxlength="100"') +
     `<label>Описание<textarea name="description" maxlength="1000">${text(row?.description ?? '')}</textarea></label>` +
     field('Цена, BYN','price',row?.price,'required type="number" min="0.01" step="0.01"') +
-    `<label>Доступно<input type="checkbox" name="is_available" ${row?.is_available !== false ? 'checked' : ''}></label>`, async (values) => {
-      await api(row ? `/api/admin/dishes/${row.dish_id}` : '/api/admin/dishes', row ? 'PUT' : 'POST', {...values, restaurant_id:Number(values.restaurant_id), category_id:Number(values.category_id), is_available:values.is_available === 'on'});
+    `<label class="check-label"><input type="checkbox" name="is_available" ${row?.is_available !== false ? 'checked' : ''}> Доступно</label>` +
+    `<section class="photo-field"><label>Фото блюда <small>Необязательно, JPEG / PNG / WEBP до 2 МБ</small><input type="file" name="dish_photo" accept="image/jpeg,image/png,image/webp"></label>${row?.has_image ? `${dishPhoto(row)}<label class="check-label"><input type="checkbox" name="remove_image"> Удалить текущее фото</label>` : ''}</section>`, async (values) => {
+      const {dish_photo, remove_image, ...data} = values;
+      const image_base64 = dish_photo?.size ? await readPhoto(dish_photo) : null;
+      await api(row ? `/api/admin/dishes/${row.dish_id}` : '/api/admin/dishes', row ? 'PUT' : 'POST', {...data, restaurant_id:Number(values.restaurant_id), category_id:Number(values.category_id), is_available:values.is_available === 'on', image_base64, remove_image:remove_image === 'on'});
       await adminDishes({...filters,restaurant_id:values.restaurant_id,search:''});
       notify('Блюдо сохранено');
-    });
+    }, 'Сохранить', 'drawer');
   clicks('newdish', () => dishForm(null));
   clicks('editdish', (id) => dishForm(rows.find(row=>row.dish_id === id)));
   clicks('deletedish', (id) => edit('Удалить блюдо?', `<p>${text(rows.find(row=>row.dish_id === id).dish_name)}</p>`, async () => {
     await api(`/api/admin/dishes/${id}`,'DELETE'); await adminDishes(filters); notify('Блюдо удалено');
   }, 'Удалить'));
+}
+
+function dishPhoto(dish) {
+  return dish.has_image ? `<img class="dish-photo" src="/api/dishes/${dish.dish_id}/image" alt="" loading="lazy">` : '';
+}
+
+function readPhoto(file) {
+  if (file.size > 2 * 1024 * 1024) throw new Error('Максимальный размер фотографии 2 МБ');
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.split(',', 2)[1]);
+    reader.onerror = () => reject(new Error('Не удалось прочитать фотографию'));
+    reader.readAsDataURL(file);
+  });
 }
 
 async function adminUsers(filters = {}, offset = 0) {
@@ -268,16 +322,38 @@ async function adminUsers(filters = {}, offset = 0) {
   content.innerHTML += `<div class="toolbar">${offset ? button('Назад','page',Math.max(0,offset-50)) : ''}${rows.length === 50 ? button('Дальше','page',offset+50) : ''}</div>`;
   filter(adminUsers);
   clicks('page', (value) => adminUsers(filters,value));
-  const userForm = (row) => edit(row ? `Изменить ${row.login}` : 'Добавить пользователя',
-    (row ? '' : field('Логин','login','','required maxlength="50"') + field('Пароль','password','','required minlength="8" maxlength="256" type="password" autocomplete="new-password"')) +
-    field('Email','email',row?.email,'required type="email" maxlength="254"') + field('Телефон','phone',row?.phone,'required maxlength="15"') +
-    select('Роль','role_id',roleOptions(row?.role_id ?? roles.find(role=>role.name === 'customer')?.id)) +
-    field('Фамилия для нового профиля','last_name','','maxlength="100"') + field('Транспорт нового курьера','transport','','maxlength="15"') +
-    (row ? select('Статус','status',option('ACTIVE','Активен',row.status)+option('BLOCKED','Заблокирован',row.status)) : ''), async (data) => {
-      await api(row ? `/api/admin/users/${row.account_id}` : '/api/admin/users', row ? 'PUT' : 'POST', {...data,role_id:Number(data.role_id),last_name:data.last_name.trim() || row?.login || data.login,transport:data.transport.trim() || 'Не указан'});
-      await adminUsers(row ? filters : {login:data.login});
-      notify('Учётная запись сохранена');
-    });
+  const userForm = async (row) => {
+    const profiles = row ? await api(`/api/admin/users/${row.account_id}`) : {};
+    edit(row ? `Изменить ${row.login}` : 'Добавить пользователя',
+      (row ? '' : field('Логин','login','','required maxlength="50"') + field('Пароль','password','','required minlength="8" maxlength="256" type="password" autocomplete="new-password"')) +
+      field('Email','email',row?.email,'required type="email" maxlength="254"') + field('Телефон','phone',row?.phone,'required maxlength="15"') +
+      select('Роль','role_id',roleOptions(row?.role_id ?? roles.find(role=>role.name === 'customer')?.id)) +
+      '<div class="profile-fields" id="profile-fields"></div>' +
+      (row ? select('Статус','status',option('ACTIVE','Активен',row.status)+option('BLOCKED','Заблокирован',row.status)) : ''), async (data) => {
+        await api(row ? `/api/admin/users/${row.account_id}` : '/api/admin/users', row ? 'PUT' : 'POST', {...data,role_id:Number(data.role_id)});
+        await adminUsers(row ? filters : {login:data.login});
+        notify('Учётная запись сохранена');
+      });
+    const roleSelect = editor.elements.role_id;
+    let displayedRole;
+    const container = $('#profile-fields');
+    const renderProfile = () => {
+      if (displayedRole && container.childElementCount) {
+        profiles[displayedRole] = Object.fromEntries([...container.querySelectorAll('input, select')].map(input => [input.name, input.value]));
+      }
+      displayedRole = roles.find(role => role.id === Number(roleSelect.value))?.name;
+      if (!['customer','courier'].includes(displayedRole)) { container.replaceChildren(); return; }
+      const profile = profiles[displayedRole] ?? {};
+      container.innerHTML = field('Фамилия','last_name',profile.last_name,'required maxlength="100"') +
+        field('Имя','first_name',profile.first_name,'maxlength="100"') + field('Отчество','patronymic',profile.patronymic,'maxlength="100"');
+      if (displayedRole === 'courier') {
+        container.innerHTML += select('Способ доставки','transport', option('','Выберите способ',profile.transport ?? '') + Object.entries(transportNames).map(([value,label]) => option(value,label,profile.transport)).join(''));
+        editor.elements.transport.required = true;
+      }
+    };
+    roleSelect.addEventListener('change', renderProfile);
+    renderProfile();
+  };
   clicks('newuser', () => userForm(null));
   clicks('edituser', (id) => userForm(rows.find(row=>row.account_id === id)));
   clicks('deleteuser', (id) => edit('Удалить учётную запись?', `<p>${text(rows.find(row=>row.account_id === id).login)} потеряет доступ. Заказы и история действий сохранятся.</p>`, async () => {
@@ -302,9 +378,9 @@ async function stats() {
 }
 
 const screens = {
-  restaurants:{label:'Рестораны',render:restaurants}, cart:{label:'Корзина',render:renderCart}, myorders:{label:'Мои заказы',render:myOrders}, addresses:{label:'Мои адреса',render:addresses},
-  adminorders:{label:'Заказы',render:adminOrders}, queue:{label:'К назначению',render:queue}, dishes:{label:'Блюда',render:adminDishes}, users:{label:'Пользователи',render:adminUsers}, audit:{label:'Журнал действий',render:auditLog}, stats:{label:'Статистика',render:stats},
-  courier:{label:'Профиль',render:() => { content.innerHTML = '<h1>Курьер</h1><p>Назначением доставок управляет администратор.</p>'; }},
+  restaurants:{label:'Рестораны',graphic:'restaurants',render:restaurants}, cart:{label:'Корзина',graphic:'cart',render:renderCart}, myorders:{label:'Мои заказы',graphic:'orders',render:myOrders}, addresses:{label:'Мои адреса',graphic:'address',render:addresses},
+  adminorders:{label:'Заказы',graphic:'orders',render:adminOrders}, queue:{label:'К назначению',graphic:'queue',render:queue}, dishes:{label:'Блюда',graphic:'dishes',render:adminDishes}, users:{label:'Пользователи',graphic:'users',render:adminUsers}, audit:{label:'Журнал действий',graphic:'audit',render:auditLog}, stats:{label:'Статистика',graphic:'stats',render:stats},
+  courier:{label:'Профиль',graphic:'profile',render:() => { content.innerHTML = '<h1>Курьер</h1><p>Назначением доставок управляет администратор.</p>'; }},
 };
 
 run(async () => {
