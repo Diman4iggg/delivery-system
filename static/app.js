@@ -155,8 +155,12 @@ function clicks(key, callback) {
 
 function clearAndLoad(title) { content.innerHTML = `<h1>${text(title)}</h1><p class="muted">Загрузка…</p>`; }
 
+const sectionStorageKey = (account) => `delivery.section.${account.role}.${account.login}`;
+
 async function navigate(section) {
   active = section;
+  try { sessionStorage.setItem(sectionStorageKey(session), section); }
+  catch { /* Navigation still works when storage is disabled. */ }
   document.querySelectorAll('#nav button').forEach(element => {
     if (element.dataset.section === section) element.setAttribute('aria-current', 'page');
     else element.removeAttribute('aria-current');
@@ -165,7 +169,7 @@ async function navigate(section) {
   await screens[section].render();
 }
 
-async function signedIn(account) {
+async function signedIn(account, {restoreSection = false} = {}) {
   session = account;
   if (account.role === 'customer') cart = restoreCart(account.login);
   $('#login-screen').hidden = true;
@@ -180,7 +184,12 @@ async function signedIn(account) {
     return `<button type="button" class="rail-action" data-section="${section}" title="${label}" aria-label="${label}">${icon(graphic)}<span class="rail-label">${label}</span></button>`;
   }).join('');
   $('#nav').querySelectorAll('button').forEach(element => { element.onclick = () => run(() => navigate(element.dataset.section)); });
-  await navigate(sections[0]);
+  let savedSection;
+  if (restoreSection) {
+    try { savedSection = sessionStorage.getItem(sectionStorageKey(account)); }
+    catch { /* Open the default section when storage is disabled. */ }
+  }
+  await navigate(sections.includes(savedSection) ? savedSection : sections[0]);
 }
 
 $('#login-form').onsubmit = (event) => {
@@ -195,19 +204,37 @@ $('#login-form').onsubmit = (event) => {
 $('#logout').onclick = () => run(async () => { await api('/api/logout', 'POST'); showLogin(); });
 
 async function restaurants(filters = {}) {
-  const rows = await api(`/api/restaurants?${fields(filters)}`);
+  const rows = await api(`/api/restaurants?${fields({...filters,include_cover:true})}`);
   if (active !== 'restaurants') return;
-  content.innerHTML = `<h1>Рестораны</h1><form id="filters" class="toolbar">${field('Название ресторана','search',filters.search ?? '', 'type="search" maxlength="100"')}<button type="submit">Найти</button>${button('Сбросить','resetrestaurants',1)}</form>` + table(['Ресторан', 'Адрес', 'Статус', ''], rows.map(row => [text(row.name), addressLabel(row), row.status === 'OPEN' ? 'Открыт' : 'Закрыт', button('Открыть меню', 'menu', row.id)]));
+  const cards = rows.map(row => {
+    const isOpen = row.status === 'OPEN';
+    const cover = row.cover_dish_id == null
+      ? `<div class="restaurant-cover restaurant-cover-placeholder" aria-hidden="true">${icon('restaurants')}</div>`
+      : `<img class="restaurant-cover" src="/api/dishes/${text(row.cover_dish_id)}/image" alt="" loading="lazy" decoding="async">`;
+    return `<li class="restaurant-card">
+      ${cover}
+      <div class="restaurant-card-body">
+        <div class="restaurant-card-heading">
+          <h2>${text(row.name)}</h2>
+          <span class="restaurant-status${isOpen ? ' is-open' : ''}">${isOpen ? 'Открыт' : 'Закрыт'}</span>
+        </div>
+        <p>${addressLabel(row)}</p>
+        <button type="button" class="secondary" data-menu="${text(row.id)}" aria-label="Открыть меню: ${text(row.name)}">Открыть меню</button>
+      </div>
+    </li>`;
+  }).join('');
+  content.innerHTML = `<h1>Рестораны</h1><form id="filters" class="toolbar">${field('Название ресторана','search',filters.search ?? '', 'type="search" maxlength="100"')}<button type="submit">Найти</button>${button('Сбросить','resetrestaurants',1)}</form>
+    ${cards ? `<ul class="restaurant-grid" role="list">${cards}</ul>` : '<p class="empty">Рестораны не найдены</p>'}`;
   filter(restaurants);
   clicks('resetrestaurants', () => restaurants());
-  clicks('menu', (id) => menu(rows.find(row => row.id === id)));
+  clicks('menu', (id) => menu(rows.find(row => row.id === id), filters));
 }
 
-async function menu(restaurant) {
+async function menu(restaurant, filters) {
   const dishes = await api(`/restaurants/${restaurant.id}/menu`);
   if (active !== 'restaurants') return;
   content.innerHTML = `<div class="toolbar">${button('К ресторанам','back',1)}${button('Открыть корзину','gocart',1)}</div><h1>${text(restaurant.name)}</h1>` + table(['Блюдо', 'Категория', 'Цена', ''], dishes.map(dish => [`<div class="dish-cell">${dishPhoto(dish)}<div><strong>${text(dish.dish_name)}</strong><br><small>${text(dish.description)}</small></div></div>`, text(dish.category_name), money(dish.price), button('Добавить', 'add', dish.dish_id)]));
-  clicks('back', () => restaurants());
+  clicks('back', () => restaurants(filters));
   clicks('gocart', () => navigate('cart'));
   clicks('add', (id) => {
     if (restaurant.status !== 'OPEN') { notify('Ресторан сейчас не принимает заказы', true); return; }
@@ -318,8 +345,27 @@ const paymentCell = (order) => order.payment_method ? `${text(paymentMethods[ord
 const orderCells = (order) => [text(order.id), text(order.restaurant_name), timestamp(order.created_at), tag(order.status), money(order.total_amount), paymentCell(order), order.scheduled_for ? timestamp(order.scheduled_for) : 'Как можно скорее', `<span class="order-comment">${text(order.comment)}</span>`];
 const orderHeads = ['Заказ', 'Ресторан', 'Создан', 'Статус', 'Сумма', 'Оплата', 'Время доставки', 'Комментарий'];
 function pagination(result, changePage) {
-  content.insertAdjacentHTML('beforeend', `<nav class="pagination" aria-label="Страницы результатов">${result.page > 1 ? button('Назад','resultpage',result.page - 1) : ''}<span>Страница ${result.page}</span>${result.has_next ? button('Дальше','resultpage',result.page + 1) : ''}</nav>`);
-  clicks('resultpage', async (page) => { await changePage(page); window.scrollTo({top:0}); });
+  if (result.total_pages < 2) return;
+  content.insertAdjacentHTML('beforeend', `<nav class="pagination" aria-label="Страницы результатов">
+    ${result.page > 1 ? button('Назад','resultpage',result.page - 1) : ''}
+    <span>Страница ${result.page} из ${result.total_pages}</span>
+    ${result.has_next ? button('Дальше','resultpage',result.page + 1) : ''}
+    <form class="page-jump">
+      <input type="number" aria-label="Номер страницы" name="page" min="1" max="${result.total_pages}" value="${result.page}" required>
+      <button type="submit" class="secondary">Перейти</button>
+    </form>
+  </nav>`);
+  const goToPage = async (page) => {
+    if (page === result.page) return;
+    await changePage(page);
+    window.scrollTo({top:0});
+  };
+  clicks('resultpage', goToPage);
+  const jump = content.querySelector('.page-jump');
+  jump.onsubmit = (event) => {
+    event.preventDefault();
+    submitOnce(jump, () => goToPage(jump.elements.namedItem('page').valueAsNumber));
+  };
 }
 
 async function myOrders(page = 1) {
@@ -342,7 +388,7 @@ async function adminOrders(filters = {}, page = 1) {
     const order = rows.find(row => row.id === id);
     edit(`Заказ №${id}`, select('Новый статус','status',transitions[order.status].map(value => option(value,statusNames[value])).join('')), async (data) => {
       await api(`/api/admin/orders/${id}`,'PATCH',data);
-      await adminOrders(filters,page);
+      await adminOrders(filters,result.page);
       notify('Статус изменён');
     });
   });
@@ -363,11 +409,24 @@ async function queue(filters = {}) {
   </form>` + (filters.order_id && !rows.length ? '<p class="empty">Этот заказ сейчас не в очереди назначения</p>' : table(['Заказ','Ресторан','Адрес доставки','Ко времени','Сумма','Действие'], rows.map(row => [text(row.order_id),text(row.restaurant_name),addressLabel(row),timestamp(row.scheduled_for),money(row.total_amount),couriers.length ? button('Назначить','assign',row.order_id,true) : 'Нет свободных курьеров'])));
   filter(queue);
   clicks('resetqueue', () => queue());
-  clicks('assign', (id) => edit(`Назначить курьера · заказ №${id}`, select('Свободный курьер','courier_id',couriers.map(courier => option(courier.id,`${courier.name} · ${courier.transport}`)).join('')), async (data) => {
-    await api(`/api/admin/queue/${id}/assign`,'POST',{courier_id:Number(data.courier_id)});
-    await queue(filters);
-    notify('Курьер назначен');
-  }, 'Назначить'));
+  const queueForm = $('#filters');
+  clicks('assign', async (id) => {
+    const candidates = await api(`/api/admin/couriers?${fields({order_id:id})}`);
+    if (active !== 'queue' || !queueForm.isConnected) return;
+    if (!candidates.length) {
+      await queue(filters);
+      notify('Свободных курьеров сейчас нет', true);
+      return;
+    }
+    const options = candidates.map(courier =>
+      option(courier.id, `${courier.name} · ${transportNames[courier.transport] ?? courier.transport}`)
+    ).join('');
+    edit(`Назначить курьера · заказ №${id}`, select('Свободный курьер','courier_id',options), async (data) => {
+      await api(`/api/admin/queue/${id}/assign`,'POST',{courier_id:Number(data.courier_id)});
+      await queue(filters);
+      notify('Курьер назначен');
+    }, 'Назначить');
+  });
 }
 
 async function adminDishes(filters = {}) {
@@ -414,8 +473,9 @@ function readPhoto(file) {
   });
 }
 
-async function adminUsers(filters = {}, offset = 0) {
-  const [roles,rows] = await Promise.all([api('/api/admin/roles'), api(`/api/admin/users?${fields({...filters,offset})}`)]);
+async function adminUsers(filters = {}, page = 1) {
+  const [roles,result] = await Promise.all([api('/api/admin/roles'), api(`/api/admin/users?${fields({...filters,page})}`)]);
+  const rows = result.items;
   if (active !== 'users') return;
   const roleOptions = (selected) => roles.map(row => option(row.id,roleNames[row.name] ?? row.name,selected)).join('');
   const actions = (row) => {
@@ -431,9 +491,8 @@ async function adminUsers(filters = {}, offset = 0) {
   });
   content.innerHTML = `<h1>Пользователи</h1><form id="filters" class="toolbar">${field('Точный логин','login',filters.login ?? '')}${select('Роль','role_id',option('','Все роли',filters.role_id ?? '') + roleOptions(filters.role_id))}<button type="submit">Найти</button>${button('Добавить пользователя','newuser',1,true)}</form>
     <div class="users-table">${table(['Логин','Роль','Аккаунт','Email','Телефон','Действия'], userRows)}</div>`;
-  content.innerHTML += `<div class="toolbar">${offset ? button('Назад','page',Math.max(0,offset-50)) : ''}${rows.length === 50 ? button('Дальше','page',offset+50) : ''}</div>`;
   filter(adminUsers);
-  clicks('page', (value) => adminUsers(filters,value));
+  pagination(result, (next) => adminUsers(filters,next));
   clicks('viewuser', userDetails);
   const userForm = async (row) => {
     const profiles = row ? await api(`/api/admin/users/${row.account_id}`) : {};
@@ -444,7 +503,7 @@ async function adminUsers(filters = {}, offset = 0) {
       '<div class="profile-fields" id="profile-fields"></div>' +
       (row ? select('Статус аккаунта','status',option('ACTIVE','Активен',row.status)+option('BLOCKED','Заблокирован',row.status)) : ''), async (data) => {
         await api(row ? `/api/admin/users/${row.account_id}` : '/api/admin/users', row ? 'PUT' : 'POST', {...data,role_id:Number(data.role_id)});
-        await adminUsers(row ? filters : {login:data.login});
+        await adminUsers(row ? filters : {login:data.login}, row ? result.page : 1);
         notify('Учётная запись сохранена');
       });
     const roleSelect = editor.elements.role_id;
@@ -470,7 +529,7 @@ async function adminUsers(filters = {}, offset = 0) {
   clicks('newuser', () => userForm(null));
   clicks('edituser', (id) => userForm(rows.find(row=>row.account_id === id)));
   clicks('deleteuser', (id) => edit('Удалить учётную запись?', `<p>${text(rows.find(row=>row.account_id === id).login)} потеряет доступ. Заказы и история действий сохранятся.</p>`, async () => {
-    await api(`/api/admin/users/${id}`,'DELETE'); await adminUsers(filters,offset); notify('Учётная запись удалена');
+    await api(`/api/admin/users/${id}`,'DELETE'); await adminUsers(filters,result.page); notify('Учётная запись удалена');
   }, 'Удалить'));
 }
 
@@ -502,11 +561,21 @@ async function courierProfile() {
   const status = courier.availability_status;
   const next = status === 'OFFLINE' ? 'AVAILABLE' : 'OFFLINE';
   const label = next === 'AVAILABLE' ? 'Выйти на линию' : 'Уйти с линии';
-  content.innerHTML = `<h1>Профиль курьера</h1><p>${text(name)}</p>
-    <div class="toolbar">${availabilityTag(status)}${status === 'BUSY' ? '' : button(label,'availability',1)}</div>` + courierSections(deliveries);
+  content.innerHTML = `<div class="courier-profile">
+    <h1>Профиль курьера</h1>
+    <div class="courier-profile-card">
+      <div class="courier-profile-identity">
+        <p>${text(name)}</p>
+        ${availabilityTag(status)}
+      </div>
+      ${status === 'BUSY' ? '' : button(label,'availability',1)}
+    </div>
+    ${courierSections(deliveries)}
+  </div>`;
   clicks('availability', async () => {
     await api('/api/courier/availability','PATCH',{status:next});
     await courierProfile();
+    $('.courier-profile-card [data-availability]')?.focus();
   });
 }
 
@@ -558,6 +627,6 @@ const screens = {
 };
 
 run(async () => {
-  try { await signedIn(await api('/api/me')); }
+  try { await signedIn(await api('/api/me'), {restoreSection:true}); }
   catch (error) { if (error.status === 401) showLogin(); else throw error; }
 });

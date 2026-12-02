@@ -13,6 +13,7 @@ from dish_photos import decode_photo, save_photo
 
 
 PAGE_SIZE = 25
+MAX_PAGE = 100_000
 
 
 def courier_deliveries(db, courier_id):
@@ -40,11 +41,15 @@ def courier_deliveries(db, courier_id):
     return {**completed, "active_orders": active, "recent_deliveries": recent}
 
 
-def read_page(db, sql, parameters, page):
+def read_page(db, sql, parameters, page, *, order_by, page_size=PAGE_SIZE):
+    ordered_sql = sql + " ORDER BY " + order_by
     if page is None:
-        return db.execute(sql + " LIMIT 100", parameters).fetchall()
-    rows = db.execute(sql + " LIMIT %s OFFSET %s", (*parameters, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE)).fetchall()
-    return {"items": rows[:PAGE_SIZE], "page": page, "has_next": len(rows) > PAGE_SIZE}
+        return db.execute(ordered_sql + " LIMIT 100", parameters).fetchall()
+    total = db.execute("SELECT COUNT(*) AS total FROM (" + sql + ") AS results", parameters).fetchone()["total"]
+    total_pages = max(1, min(MAX_PAGE, (total + page_size - 1) // page_size))
+    page = min(page, total_pages)
+    rows = db.execute(ordered_sql + " LIMIT %s OFFSET %s", (*parameters, page_size, (page - 1) * page_size)).fetchall()
+    return {"items": rows, "page": page, "total_pages": total_pages, "has_next": page < total_pages}
 
 
 def delivery_slots(db, restaurant_id, day):
@@ -173,14 +178,28 @@ def install_portal(app, get_connection, verify_password):
         return {"ok": True}
 
     @api.get("/restaurants")
-    def restaurants(search: str = Query(default="", max_length=100), user=Depends(current_user)):
+    def restaurants(search: str = Query(default="", max_length=100), include_cover: bool = False,
+                    user=Depends(current_user)):
         with database() as db:
             term = search.strip()
             return db.execute("""
-                SELECT id, name, city, street, house_number, status
-                FROM public.restaurant WHERE %s = '' OR strpos(lower(name), lower(%s)) > 0
-                ORDER BY name, id
-            """, (term, term)).fetchall()
+                SELECT r.id, r.name, r.city, r.street, r.house_number, r.status,
+                       CASE WHEN %s THEN (
+                           SELECT m.dish_id
+                           FROM public.v_menu_items m
+                           JOIN public.dish_image i ON i.dish_id = m.dish_id
+                           WHERE m.restaurant_id = r.id AND m.is_available
+                           ORDER BY CASE
+                               WHEN m.category_name IN ('Напитки', 'Гарниры') THEN 2
+                               WHEN m.category_name IN ('Десерты', 'Салаты') THEN 1
+                               ELSE 0
+                           END, m.dish_id
+                           LIMIT 1
+                       ) END AS cover_dish_id
+                FROM public.restaurant r
+                WHERE %s = '' OR strpos(lower(r.name), lower(%s)) > 0
+                ORDER BY r.name, r.id
+            """, (include_cover, term, term)).fetchall()
 
     @api.get("/restaurants/{restaurant_id}/delivery-slots")
     def restaurant_delivery_slots(restaurant_id: int, day: date, user=Depends(require_customer)):
@@ -211,7 +230,7 @@ def install_portal(app, get_connection, verify_password):
             return row
 
     @api.get("/orders")
-    def orders(page: int | None = Query(default=None, ge=1, le=100000), user=Depends(require_customer)):
+    def orders(page: int | None = Query(default=None, ge=1, le=MAX_PAGE), user=Depends(require_customer)):
         with database() as db:
             return read_page(db, """
                 SELECT o.id, r.name AS restaurant_name, o.status, o.total_amount,
@@ -220,8 +239,8 @@ def install_portal(app, get_connection, verify_password):
                 FROM public.food_order o JOIN public.restaurant r ON r.id = o.restaurant_id
                 JOIN public.delivery_address a ON a.id = o.address_id
                 LEFT JOIN public.payment p ON p.order_id = o.id
-                WHERE a.customer_id = %s ORDER BY o.created_at DESC, o.id DESC
-            """, (user["customer_id"],), page)
+                WHERE a.customer_id = %s
+            """, (user["customer_id"],), page, order_by="o.created_at DESC, o.id DESC")
 
     @api.post("/orders", status_code=201)
     def place_order(data: OrderInput, user=Depends(require_customer)):
@@ -337,7 +356,8 @@ def install_portal(app, get_connection, verify_password):
             return db.execute("SELECT id, name FROM public.role ORDER BY id").fetchall()
 
     @api.get("/admin/users")
-    def users(login: str | None = None, role_id: int | None = None, offset: int = 0, user=Depends(require_admin)):
+    def users(login: str | None = None, role_id: int | None = None, offset: int = 0,
+              page: int | None = Query(default=None, ge=1, le=MAX_PAGE), user=Depends(require_admin)):
         clauses, values = [], []
         if login:
             clauses.append("u.login = %s")
@@ -346,12 +366,15 @@ def install_portal(app, get_connection, verify_password):
             clauses.append("u.role_id = %s")
             values.append(role_id)
         predicate = " WHERE " + " AND ".join(clauses) if clauses else ""
+        sql = """
+            SELECT u.*, c.availability_status
+            FROM public.v_users_with_roles u
+            LEFT JOIN public.courier c ON c.account_id = u.account_id AND u.role_name = 'courier'
+        """ + predicate
         with database() as db:
-            return db.execute("""
-                SELECT u.*, c.availability_status
-                FROM public.v_users_with_roles u
-                LEFT JOIN public.courier c ON c.account_id = u.account_id AND u.role_name = 'courier'
-            """ + predicate + " ORDER BY u.account_id LIMIT 50 OFFSET %s", (*values, max(0, offset))).fetchall()
+            if page is None:
+                return db.execute(sql + " ORDER BY u.account_id LIMIT 50 OFFSET %s", (*values, max(0, offset))).fetchall()
+            return read_page(db, sql, values, page, order_by="u.account_id", page_size=50)
 
     @api.post("/admin/users", status_code=201)
     def create_user(data: AccountCreate, user=Depends(require_admin)):
@@ -456,7 +479,7 @@ def install_portal(app, get_connection, verify_password):
 
     @api.get("/admin/orders")
     def admin_orders(status: OrderStatus | None = None, order_id: int | None = None,
-                     page: int | None = Query(default=None, ge=1, le=100000), user=Depends(require_admin)):
+                     page: int | None = Query(default=None, ge=1, le=MAX_PAGE), user=Depends(require_admin)):
         with database() as db:
             return read_page(db, """
                 SELECT o.id, r.name AS restaurant_name, o.status, o.total_amount,
@@ -466,8 +489,7 @@ def install_portal(app, get_connection, verify_password):
                 LEFT JOIN public.payment p ON p.order_id = o.id
                 WHERE (%s::int IS NULL OR o.id = %s) AND
                       (%s::public.food_order_status IS NULL OR o.status = %s)
-                ORDER BY o.created_at DESC, o.id DESC
-            """, (order_id, order_id, status, status), page)
+            """, (order_id, order_id, status, status), page, order_by="o.created_at DESC, o.id DESC")
 
     @api.patch("/admin/orders/{order_id}")
     def update_order(order_id: int, data: OrderUpdate, user=Depends(require_admin)):
@@ -504,15 +526,39 @@ def install_portal(app, get_connection, verify_password):
             return {"id": order_id, "status": data.status}
 
     @api.get("/admin/couriers")
-    def available_couriers(user=Depends(require_admin)):
+    def available_couriers(order_id: int | None = Query(default=None, gt=0, le=2147483647),
+                           user=Depends(require_admin)):
         with database() as db:
             return db.execute("""
-                SELECT c.id, concat_ws(' ', c.last_name, c.first_name) AS name, c.transport
-                FROM public.courier c JOIN public.account a ON a.id = c.account_id
-                JOIN public.role r ON r.id = a.role_id
-                WHERE c.availability_status = 'AVAILABLE' AND a.status = 'ACTIVE' AND r.name = 'courier'
-                ORDER BY c.last_name, c.id
-            """).fetchall()
+                WITH route AS (
+                    SELECT o.id, lower(btrim(r.city)) = lower(btrim(a.city)) AS same_city,
+                           lower(btrim(r.street)) = lower(btrim(a.street)) AS same_street
+                    FROM public.food_order o
+                    JOIN public.restaurant r ON r.id = o.restaurant_id
+                    JOIN public.delivery_address a ON a.id = o.address_id
+                    WHERE o.id = %s
+                ), candidates AS (
+                    SELECT c.id, concat_ws(' ', c.last_name, c.first_name) AS name,
+                           c.transport, c.last_name,
+                           CASE
+                               WHEN route.id IS NULL THEN NULL
+                               WHEN route.same_city AND route.same_street AND c.transport = 'on_foot' THEN 1
+                               WHEN route.same_city AND c.transport IN ('bicycle', 'scooter')
+                                   THEN CASE WHEN route.same_street THEN 2 ELSE 1 END
+                               WHEN c.transport = 'car'
+                                   THEN CASE WHEN route.same_city AND route.same_street THEN 3
+                                             WHEN route.same_city THEN 2 ELSE 1 END
+                           END AS priority
+                    FROM public.courier c
+                    JOIN public.account a ON a.id = c.account_id
+                    JOIN public.role r ON r.id = a.role_id
+                    LEFT JOIN route ON true
+                    WHERE c.availability_status = 'AVAILABLE' AND a.status = 'ACTIVE' AND r.name = 'courier'
+                )
+                SELECT id, name, transport
+                FROM candidates
+                ORDER BY priority NULLS LAST, CASE WHEN priority IS NOT NULL THEN random() END, last_name, id
+            """, (order_id,)).fetchall()
 
     @api.post("/admin/queue/{order_id}/assign")
     def assign_delivery(order_id: int, data: Assignment, user=Depends(require_admin)):
@@ -543,7 +589,7 @@ def install_portal(app, get_connection, verify_password):
 
     @api.get("/admin/audit")
     def audit_entries(login: str | None = None, date_from: str | None = None, date_to: str | None = None,
-                      action: str | None = None, page: int | None = Query(default=None, ge=1, le=100000), user=Depends(require_admin)):
+                      action: str | None = None, page: int | None = Query(default=None, ge=1, le=MAX_PAGE), user=Depends(require_admin)):
         clauses, values = [], []
         if login:
             clauses.append("al.account_id = (SELECT id FROM public.account WHERE login = %s)")
@@ -567,7 +613,7 @@ def install_portal(app, get_connection, verify_password):
             return read_page(db, """
                 SELECT al.id, al.occurred_at, a.login, al.action_type, al.object_type, al.object_id, al.description
                 FROM public.audit_log al LEFT JOIN public.account a ON a.id = al.account_id
-            """ + predicate + " ORDER BY al.occurred_at DESC, al.id DESC", values, page)
+            """ + predicate, values, page, order_by="al.occurred_at DESC, al.id DESC")
 
     @api.get("/admin/stats")
     def stats(user=Depends(require_admin)):

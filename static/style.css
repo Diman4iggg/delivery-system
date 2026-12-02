@@ -54,13 +54,52 @@ label{display:grid;gap:.3rem;font-weight:600;color:#3e342c}input,select,textarea
 .dish-cell { display:flex; align-items:center; gap:.7rem; }
 .dish-photo { display:block; width:3.25rem; height:3.25rem; border-radius:7px; object-fit:cover; flex:none; }
 .photo-field .dish-photo { width:8rem; height:6rem; }
+.restaurant-grid {
+  display:grid;
+  grid-template-columns:repeat(auto-fill,minmax(min(100%,16.5rem),1fr));
+  gap:1.15rem;
+  list-style:none;
+  margin:0;
+  padding:0;
+}
+.restaurant-card {
+  min-width:0;
+  display:flex;
+  flex-direction:column;
+  border:1px solid var(--line);
+  border-radius:12px;
+  overflow:hidden;
+  background:white;
+}
+.restaurant-cover {
+  display:block;
+  width:100%;
+  aspect-ratio:16 / 9;
+  object-fit:cover;
+  background:var(--paper);
+}
+.restaurant-cover-placeholder { display:grid; place-items:center; color:var(--muted); }
+.restaurant-cover-placeholder svg { width:2.5rem; height:2.5rem; }
+.restaurant-card-body { display:flex; flex-direction:column; gap:.6rem; flex:1; padding:1rem; }
+.restaurant-card-heading { display:flex; align-items:baseline; flex-wrap:wrap; gap:.4rem .65rem; }
+.restaurant-card-heading h2 { margin:0; font-size:1.15rem; overflow-wrap:anywhere; }
+.restaurant-card-body p { margin:0 0 .45rem; color:var(--muted); font-size:.9rem; }
+.restaurant-card-body button { align-self:stretch; margin-top:auto; }
+.restaurant-status { padding:.16rem .45rem; border-radius:6px; background:#f4eee8; color:#65564a; font-size:.78rem; font-weight:600; }
+.restaurant-status.is-open { background:#e9f2e7; color:#31583a; }
+@media (width <= 740px) {
+  #workspace { grid-template-columns:minmax(0,1fr); }
+}
 .checkout-form { display:grid; gap:1rem; max-width:34rem; }
 .checkout-form small { font-weight:400; }
 .delivery-schedule { display:grid; grid-template-columns:repeat(auto-fit,minmax(11rem,1fr)); gap:.6rem 1rem; align-items:end; }
 .schedule-message { grid-column:1/-1; }
 .schedule-message:empty { display:none; }
-.pagination { display:flex; gap:.8rem; align-items:center; margin-top:1rem; }
+.pagination { display:flex; flex-wrap:wrap; gap:.6rem; align-items:center; margin-top:1rem; overflow:visible; }
 .pagination button { border-color:var(--line); color:var(--accent); }
+.pagination span { white-space:nowrap; }
+.page-jump { display:flex; align-items:center; gap:.4rem; }
+.page-jump input[type=number] { width:5.25rem; }
 .order-comment { display:block; min-width:10ch; max-width:28ch; overflow-wrap:anywhere; }
 .profile-details { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.9rem; margin:0; }
 .profile-details dt { font-size:.8rem; color:var(--muted); }
@@ -70,6 +109,25 @@ label{display:grid;gap:.3rem;font-weight:600;color:#3e342c}input,select,textarea
 .users-table th:last-child { width:1%; }
 .user-actions { display:flex; align-items:center; gap:.35rem; white-space:nowrap; }
 .user-actions button { padding:.4rem .6rem; font-size:.875rem; }
+.courier-profile { max-width:52rem; }
+.courier-profile h1 { font-size:clamp(1.75rem, 3vw, 2.25rem); margin:0 0 1rem; }
+.courier-profile-card {
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:.85rem 1.25rem;
+  padding:1rem;
+  border:1px solid var(--line);
+  border-radius:10px;
+}
+.courier-profile-identity { display:flex; align-items:center; flex-wrap:wrap; gap:.35rem .75rem; min-width:0; }
+.courier-profile-identity p { margin:0; font-weight:650; overflow-wrap:anywhere; }
+.courier-profile-identity .tag { font-size:.85rem; }
+.courier-profile-card button { flex:none; }
+@media (width <= 480px) {
+  .courier-profile-card { flex-direction:column; align-items:flex-start; }
+}
 .courier-section { margin-block:1rem; }
 .courier-section summary { cursor:pointer; font-weight:650; }
 .courier-section[open] summary { margin-bottom:.75rem; }
