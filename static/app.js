@@ -421,9 +421,16 @@ async function adminUsers(filters = {}, offset = 0) {
   const actions = (row) => {
     const profile = button('Профиль','viewuser',row.account_id);
     const canEdit = row.login !== session.login && row.status !== 'DELETED';
-    return `<div class="actions">${profile}${canEdit ? button('Изменить','edituser',row.account_id) + button('Удалить','deleteuser',row.account_id) : ''}</div>`;
+    return `<div class="user-actions">${profile}${canEdit ? button('Изменить','edituser',row.account_id) + button('Удалить','deleteuser',row.account_id) : ''}</div>`;
   };
-  content.innerHTML = `<h1>Пользователи</h1><form id="filters" class="toolbar">${field('Точный логин','login',filters.login ?? '')}${select('Роль','role_id',option('','Все роли',filters.role_id ?? '') + roleOptions(filters.role_id))}<button type="submit">Найти</button>${button('Добавить пользователя','newuser',1,true)}</form>` + table(['Логин','Роль','Аккаунт','Доступность курьера','Email','Телефон','Действия'], rows.map(row => [text(row.login),text(roleNames[row.role_name] ?? row.role_name),tag(row.status),availabilityTag(row.availability_status),text(row.email),text(row.phone),actions(row)]));
+  const userRows = rows.map(row => {
+    const availability = row.role_name === 'courier' && row.availability_status
+      ? `<small class="user-availability">${text(availabilityNames[row.availability_status])}</small>` : '';
+    return [text(row.login), text(roleNames[row.role_name] ?? row.role_name) + availability,
+      tag(row.status), text(row.email), text(row.phone), actions(row)];
+  });
+  content.innerHTML = `<h1>Пользователи</h1><form id="filters" class="toolbar">${field('Точный логин','login',filters.login ?? '')}${select('Роль','role_id',option('','Все роли',filters.role_id ?? '') + roleOptions(filters.role_id))}<button type="submit">Найти</button>${button('Добавить пользователя','newuser',1,true)}</form>
+    <div class="users-table">${table(['Логин','Роль','Аккаунт','Email','Телефон','Действия'], userRows)}</div>`;
   content.innerHTML += `<div class="toolbar">${offset ? button('Назад','page',Math.max(0,offset-50)) : ''}${rows.length === 50 ? button('Дальше','page',offset+50) : ''}</div>`;
   filter(adminUsers);
   clicks('page', (value) => adminUsers(filters,value));

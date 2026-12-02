@@ -65,6 +65,11 @@ label{display:grid;gap:.3rem;font-weight:600;color:#3e342c}input,select,textarea
 .profile-details { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.9rem; margin:0; }
 .profile-details dt { font-size:.8rem; color:var(--muted); }
 .profile-details dd { margin:.2rem 0 0; overflow-wrap:anywhere; }
+.user-availability { display:block; margin-top:.2rem; white-space:nowrap; }
+.users-table td:nth-child(4) { overflow-wrap:anywhere; }
+.users-table th:last-child { width:1%; }
+.user-actions { display:flex; align-items:center; gap:.35rem; white-space:nowrap; }
+.user-actions button { padding:.4rem .6rem; font-size:.875rem; }
 .courier-section { margin-block:1rem; }
 .courier-section summary { cursor:pointer; font-weight:650; }
 .courier-section[open] summary { margin-bottom:.75rem; }
