@@ -15,6 +15,31 @@ from dish_photos import decode_photo, save_photo
 PAGE_SIZE = 25
 
 
+def courier_deliveries(db, courier_id):
+    completed = db.execute("""
+        SELECT COUNT(*) AS completed_count
+        FROM public.delivery WHERE courier_id = %s AND delivery_status = 'DELIVERED'
+    """, (courier_id,)).fetchone()
+    delivery_orders = """
+        SELECT o.id AS order_id, r.name AS restaurant_name, d.delivery_status,
+               d.assigned_at, d.delivered_at
+        FROM public.delivery d
+        JOIN public.food_order o ON o.id = d.order_id
+        JOIN public.restaurant r ON r.id = o.restaurant_id
+        WHERE d.courier_id = %s
+    """
+    active = db.execute(delivery_orders + """
+        AND d.delivery_status IN ('ASSIGNED', 'PICKED_UP', 'IN_TRANSIT')
+        ORDER BY d.assigned_at DESC NULLS LAST, d.id DESC
+    """, (courier_id,)).fetchall()
+    recent = db.execute(delivery_orders + """
+        AND d.delivery_status IN ('DELIVERED', 'CANCELLED')
+        ORDER BY COALESCE(d.delivered_at, d.assigned_at) DESC NULLS LAST, d.id DESC
+        LIMIT 10
+    """, (courier_id,)).fetchall()
+    return {**completed, "active_orders": active, "recent_deliveries": recent}
+
+
 def read_page(db, sql, parameters, page):
     if page is None:
         return db.execute(sql + " LIMIT 100", parameters).fetchall()
@@ -88,6 +113,36 @@ def install_portal(app, get_connection, verify_password):
         if user["role"] != "customer" or user["customer_id"] is None:
             raise HTTPException(403, "Для оформления заказа нужен профиль клиента")
         return user
+
+    def require_courier(user=Depends(current_user)):
+        if user["role"] != "courier":
+            raise HTTPException(403, "Доступ только для курьера")
+        return user
+
+    @api.get("/courier/profile")
+    def courier_profile(user=Depends(require_courier)):
+        with database() as db:
+            courier = db.execute("""
+                SELECT id, last_name, first_name, patronymic, availability_status
+                FROM public.courier WHERE account_id = %s
+            """, (user["id"],)).fetchone()
+            if courier is None:
+                raise HTTPException(404, "Профиль курьера не найден")
+            return {"courier": courier, "deliveries": courier_deliveries(db, courier["id"])}
+
+    @api.patch("/courier/availability")
+    def set_courier_availability(data: CourierAvailability, user=Depends(require_courier)):
+        with database() as db:
+            courier = db.execute("""
+                UPDATE public.courier SET availability_status = %s
+                WHERE account_id = %s AND availability_status IN ('AVAILABLE', 'OFFLINE')
+                RETURNING id, availability_status
+            """, (data.status, user["id"])).fetchone()
+            if courier is None:
+                raise HTTPException(409, "Статус можно изменить после завершения доставки")
+            label = "На линии" if data.status == "AVAILABLE" else "Не на линии"
+            audit(db, user["id"], "UPDATE", "courier", courier["id"], f"Статус курьера: {label}")
+            return {"availability_status": courier["availability_status"]}
 
     @api.post("/login")
     def login(data: Credentials, request: Request):
@@ -285,14 +340,18 @@ def install_portal(app, get_connection, verify_password):
     def users(login: str | None = None, role_id: int | None = None, offset: int = 0, user=Depends(require_admin)):
         clauses, values = [], []
         if login:
-            clauses.append("login = %s")
+            clauses.append("u.login = %s")
             values.append(login)
         if role_id is not None:
-            clauses.append("role_id = %s")
+            clauses.append("u.role_id = %s")
             values.append(role_id)
         predicate = " WHERE " + " AND ".join(clauses) if clauses else ""
         with database() as db:
-            return db.execute("SELECT * FROM public.v_users_with_roles" + predicate + " ORDER BY account_id LIMIT 50 OFFSET %s", (*values, max(0, offset))).fetchall()
+            return db.execute("""
+                SELECT u.*, c.availability_status
+                FROM public.v_users_with_roles u
+                LEFT JOIN public.courier c ON c.account_id = u.account_id AND u.role_name = 'courier'
+            """ + predicate + " ORDER BY u.account_id LIMIT 50 OFFSET %s", (*values, max(0, offset))).fetchall()
 
     @api.post("/admin/users", status_code=201)
     def create_user(data: AccountCreate, user=Depends(require_admin)):
@@ -320,7 +379,11 @@ def install_portal(app, get_connection, verify_password):
             if account is None:
                 raise HTTPException(404, "Учётная запись не найдена")
             customer = db.execute("SELECT id, last_name, first_name, patronymic FROM public.customer WHERE account_id = %s", (account_id,)).fetchone()
-            courier = db.execute("SELECT last_name, first_name, patronymic, transport FROM public.courier WHERE account_id = %s", (account_id,)).fetchone()
+            courier = db.execute("""
+                SELECT id, last_name, first_name, patronymic, transport, availability_status
+                FROM public.courier WHERE account_id = %s
+            """, (account_id,)).fetchone()
+            deliveries = courier_deliveries(db, courier["id"]) if account["role_name"] == "courier" and courier else None
             addresses, recent_orders, order_totals = [], [], None
             if customer is not None:
                 addresses = db.execute("""
@@ -340,7 +403,7 @@ def install_portal(app, get_connection, verify_password):
                     JOIN public.delivery_address a ON a.id = o.address_id
                     WHERE a.customer_id = %s ORDER BY o.created_at DESC, o.id DESC LIMIT 5
                 """, (customer["id"],)).fetchall()
-        return {"account": account, "customer": customer, "courier": courier,
+        return {"account": account, "customer": customer, "courier": courier, "courier_deliveries": deliveries,
                 "addresses": addresses, "order_totals": order_totals, "recent_orders": recent_orders}
 
     @api.put("/admin/users/{account_id}")
@@ -555,6 +618,10 @@ def save_profile(db, account_id, role, data):
         ON CONFLICT (account_id) DO UPDATE SET last_name = EXCLUDED.last_name,
             first_name = EXCLUDED.first_name, patronymic = EXCLUDED.patronymic, transport = EXCLUDED.transport
     """, (*name, data.transport))
+
+
+class CourierAvailability(BaseModel):
+    status: Literal["AVAILABLE", "OFFLINE"]
 
 
 class Credentials(BaseModel):

@@ -7,6 +7,7 @@ const money = (value) => new Intl.NumberFormat('ru-BY', {style:'currency', curre
 const timestamp = (value) => value ? text(value.replace('T', ' ').slice(0, 16)) : '—';
 const statusNames = {CREATED:'Новый', CONFIRMED:'Подтверждён', PREPARING:'Готовится', READY:'Готов', DELIVERING:'В пути', COMPLETED:'Завершён', CANCELLED:'Отменён', ACTIVE:'Активен', BLOCKED:'Заблокирован', DELETED:'Удалён'};
 const roleNames = {admin:'Администратор', customer:'Клиент', courier:'Курьер'};
+const availabilityNames = {AVAILABLE:'На линии', BUSY:'Занят', OFFLINE:'Не на линии'};
 const actionNames = {LOGIN:'Вход', CREATE:'Добавление', UPDATE:'Изменение', DELETE:'Удаление', ASSIGN:'Назначение', REFRESH:'Пересчёт'};
 const transportNames = {car:'Автомобиль', bicycle:'Велосипед', scooter:'Скутер', on_foot:'Пешком'};
 const paymentMethods = {CASH:'Наличными при получении', CARD:'Картой при получении', ONLINE:'Онлайн'};
@@ -422,7 +423,7 @@ async function adminUsers(filters = {}, offset = 0) {
     const canEdit = row.login !== session.login && row.status !== 'DELETED';
     return `<div class="actions">${profile}${canEdit ? button('Изменить','edituser',row.account_id) + button('Удалить','deleteuser',row.account_id) : ''}</div>`;
   };
-  content.innerHTML = `<h1>Пользователи</h1><form id="filters" class="toolbar">${field('Точный логин','login',filters.login ?? '')}${select('Роль','role_id',option('','Все роли',filters.role_id ?? '') + roleOptions(filters.role_id))}<button type="submit">Найти</button>${button('Добавить пользователя','newuser',1,true)}</form>` + table(['Логин','Роль','Статус','Email','Телефон','Действия'], rows.map(row => [text(row.login),text(roleNames[row.role_name] ?? row.role_name),tag(row.status),text(row.email),text(row.phone),actions(row)]));
+  content.innerHTML = `<h1>Пользователи</h1><form id="filters" class="toolbar">${field('Точный логин','login',filters.login ?? '')}${select('Роль','role_id',option('','Все роли',filters.role_id ?? '') + roleOptions(filters.role_id))}<button type="submit">Найти</button>${button('Добавить пользователя','newuser',1,true)}</form>` + table(['Логин','Роль','Аккаунт','Доступность курьера','Email','Телефон','Действия'], rows.map(row => [text(row.login),text(roleNames[row.role_name] ?? row.role_name),tag(row.status),availabilityTag(row.availability_status),text(row.email),text(row.phone),actions(row)]));
   content.innerHTML += `<div class="toolbar">${offset ? button('Назад','page',Math.max(0,offset-50)) : ''}${rows.length === 50 ? button('Дальше','page',offset+50) : ''}</div>`;
   filter(adminUsers);
   clicks('page', (value) => adminUsers(filters,value));
@@ -434,7 +435,7 @@ async function adminUsers(filters = {}, offset = 0) {
       field('Email','email',row?.email,'required type="email" maxlength="254"') + field('Телефон','phone',row?.phone,'required maxlength="15"') +
       select('Роль','role_id',roleOptions(row?.role_id ?? roles.find(role=>role.name === 'customer')?.id)) +
       '<div class="profile-fields" id="profile-fields"></div>' +
-      (row ? select('Статус','status',option('ACTIVE','Активен',row.status)+option('BLOCKED','Заблокирован',row.status)) : ''), async (data) => {
+      (row ? select('Статус аккаунта','status',option('ACTIVE','Активен',row.status)+option('BLOCKED','Заблокирован',row.status)) : ''), async (data) => {
         await api(row ? `/api/admin/users/${row.account_id}` : '/api/admin/users', row ? 'PUT' : 'POST', {...data,role_id:Number(data.role_id)});
         await adminUsers(row ? filters : {login:data.login});
         notify('Учётная запись сохранена');
@@ -466,22 +467,62 @@ async function adminUsers(filters = {}, offset = 0) {
   }, 'Удалить'));
 }
 
+const deliveryStatusNames = {ASSIGNED:'Назначен', PICKED_UP:'Забран', IN_TRANSIT:'В пути', DELIVERED:'Доставлен', CANCELLED:'Отменён'};
+const availabilityTag = (status) => status ? `<span class="tag">${text(availabilityNames[status] ?? status)}</span>` : '—';
+
+function courierSections(deliveries) {
+  const activeRows = deliveries.active_orders.map(order => [
+    text(order.order_id), text(order.restaurant_name), text(deliveryStatusNames[order.delivery_status]), timestamp(order.assigned_at),
+  ]);
+  const recentRows = deliveries.recent_deliveries.map(order => [
+    text(order.order_id), text(order.restaurant_name), text(deliveryStatusNames[order.delivery_status]), timestamp(order.delivered_at ?? order.assigned_at),
+  ]);
+  return `<p class="profile-summary">Выполнено доставок <strong>${text(deliveries.completed_count)}</strong></p>
+    <details class="courier-section" open>
+      <summary>Активные заказы (${activeRows.length})</summary>
+      ${activeRows.length ? table(['№','Ресторан','Статус','Назначен'], activeRows) : '<p class="empty">Активных заказов пока нет</p>'}
+    </details>
+    <details class="courier-section">
+      <summary>Последние доставки</summary>
+      ${recentRows.length ? table(['№','Ресторан','Статус','Дата'], recentRows) : '<p class="empty">История доставок пока пуста</p>'}
+    </details>`;
+}
+
+async function courierProfile() {
+  const {courier, deliveries} = await api('/api/courier/profile');
+  if (active !== 'courier') return;
+  const name = [courier.last_name, courier.first_name, courier.patronymic].filter(Boolean).join(' ');
+  const status = courier.availability_status;
+  const next = status === 'OFFLINE' ? 'AVAILABLE' : 'OFFLINE';
+  const label = next === 'AVAILABLE' ? 'Выйти на линию' : 'Уйти с линии';
+  content.innerHTML = `<h1>Профиль курьера</h1><p>${text(name)}</p>
+    <div class="toolbar">${availabilityTag(status)}${status === 'BUSY' ? '' : button(label,'availability',1)}</div>` + courierSections(deliveries);
+  clicks('availability', async () => {
+    await api('/api/courier/availability','PATCH',{status:next});
+    await courierProfile();
+  });
+}
+
 async function userDetails(id) {
-  const {account, customer, courier, addresses, order_totals:totals, recent_orders:recent} = await api(`/api/admin/users/${id}`);
+  const {account, customer, courier, addresses, order_totals:totals, recent_orders:recent, courier_deliveries:deliveries} = await api(`/api/admin/users/${id}`);
   const profile = account.role_name === 'courier' ? courier : customer;
   const name = profile && [profile.last_name,profile.first_name,profile.patronymic].filter(Boolean).join(' ');
   const details = [
     ['ФИО',text(name || '—')], ['Роль',text(roleNames[account.role_name] ?? account.role_name)],
-    ['Статус',tag(account.status)], ['Телефон',text(account.phone)], ['Email',text(account.email)],
+    ['Статус аккаунта',tag(account.status)], ['Телефон',text(account.phone)], ['Email',text(account.email)],
     ['Дата регистрации',timestamp(account.registered_at)],
   ];
-  if (account.role_name === 'courier' && courier) details.push(['Способ доставки',text(transportNames[courier.transport] ?? courier.transport)]);
+  if (account.role_name === 'courier' && courier) {
+    details.push(['Доступность курьера',availabilityTag(courier.availability_status)],
+      ['Способ доставки',text(transportNames[courier.transport] ?? courier.transport)]);
+  }
   let body = `<dl class="profile-details">${details.map(([label,value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join('')}</dl>`;
   if (totals) {
     body += `<section class="profile-summary"><h3>Заказы клиента</h3><p>Всего ${text(totals.order_count)} · ${money(totals.order_total)}<br>Завершено ${text(totals.completed_count)} · ${money(totals.completed_total)}</p></section>`;
     body += `<section><h3>Адреса доставки</h3>${addresses.length ? `<ul class="profile-addresses">${addresses.map(address => `<li>${addressLabel(address)}${address.comment ? `<br><small>${text(address.comment)}</small>` : ''}</li>`).join('')}</ul>` : '<p>Адресов пока нет</p>'}</section>`;
     body += `<section><h3>Последние заказы</h3>${table(['№','Ресторан','Статус','Сумма'], recent.map(order => [text(order.id),text(order.restaurant_name),tag(order.status),money(order.total_amount)]))}</section>`;
   }
+  if (deliveries) body += courierSections(deliveries);
   showDetails(`Профиль · ${account.login}`, body);
 }
 
@@ -506,7 +547,7 @@ async function stats() {
 const screens = {
   restaurants:{label:'Рестораны',graphic:'restaurants',render:restaurants}, cart:{label:'Корзина',graphic:'cart',render:renderCart}, myorders:{label:'Мои заказы',graphic:'orders',render:myOrders}, addresses:{label:'Мои адреса',graphic:'address',render:addresses},
   adminorders:{label:'Заказы',graphic:'orders',render:adminOrders}, queue:{label:'К назначению',graphic:'queue',render:queue}, dishes:{label:'Блюда',graphic:'dishes',render:adminDishes}, users:{label:'Пользователи',graphic:'users',render:adminUsers}, audit:{label:'Журнал действий',graphic:'audit',render:auditLog}, stats:{label:'Статистика',graphic:'stats',render:stats},
-  courier:{label:'Профиль',graphic:'profile',render:() => { content.innerHTML = '<h1>Курьер</h1><p>Назначением доставок управляет администратор.</p>'; }},
+  courier:{label:'Профиль',graphic:'profile',render:courierProfile},
 };
 
 run(async () => {
