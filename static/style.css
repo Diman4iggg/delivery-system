@@ -109,6 +109,16 @@ label{display:grid;gap:.3rem;font-weight:600;color:#3e342c}input,select,textarea
 .profile-details { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.9rem; margin:0; }
 .profile-details dt { font-size:.8rem; color:var(--muted); }
 .profile-details dd { margin:.2rem 0 0; overflow-wrap:anywhere; }
+.restaurant-settings-address { margin:0; }
+.restaurant-settings-hours { display:grid; gap:.5rem; min-width:0; border:1px solid var(--line); border-radius:8px; padding:.7rem; }
+.restaurant-settings-hours legend { font-weight:650; padding-inline:.25rem; }
+.restaurant-hours-row { display:grid; grid-template-columns:minmax(0,1fr) repeat(2,minmax(0,6.45rem)); gap:.45rem; align-items:center; }
+.restaurant-hours-row label { font-size:.88rem; font-weight:500; overflow-wrap:anywhere; }
+.restaurant-hours-row input { min-width:0; }
+.restaurant-hours-row input[type=time] { padding:.35rem .3rem; font-size:.86rem; }
+.restaurant-hours-row input:disabled { background:#f7f5f2; color:var(--muted); }
+.restaurant-hours-head { color:var(--muted); font-size:.78rem; }
+.restaurant-settings-hours > small { margin-top:.3rem; }
 .user-availability { display:block; margin-top:.2rem; white-space:nowrap; }
 .users-table td:nth-child(4) { overflow-wrap:anywhere; }
 .users-table th:last-child { width:1%; }

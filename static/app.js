@@ -34,6 +34,7 @@ let active;
 let noticeTimer;
 let menuObserver;
 let restaurantSearchId = 0;
+let restaurantRefresh;
 
 function stopMenuScroll() {
   menuObserver?.disconnect();
@@ -95,6 +96,7 @@ async function run(action) {
 
 function showLogin() {
   stopMenuScroll();
+  clearInterval(restaurantRefresh);
   session = null;
   cart = {restaurant:null, items:new Map()};
   $('#workspace').hidden = true;
@@ -168,6 +170,7 @@ const sectionStorageKey = (account) => `delivery.section.${account.role}.${accou
 
 async function navigate(section, render = screens[section].render) {
   stopMenuScroll();
+  clearInterval(restaurantRefresh);
   if (section !== 'restaurants') setRestaurantUrl();
   active = section;
   try { sessionStorage.setItem(sectionStorageKey(session), section); }
@@ -189,7 +192,7 @@ async function signedIn(account, {restoreSection = false} = {}) {
   $('#identity').textContent = account.login;
   $('#identity-role').textContent = roleLabel;
   $('#profile-badge').title = account.login + ' · ' + roleLabel;
-  const sections = account.role === 'admin' ? ['adminorders','queue','dishes','users','audit','stats'] : account.role === 'customer' ? ['restaurants','cart','myorders','addresses'] : ['courier'];
+  const sections = account.role === 'admin' ? ['adminorders','queue','adminrestaurants','dishes','users','audit','stats'] : account.role === 'customer' ? ['restaurants','cart','myorders','addresses'] : ['courier'];
   $('#nav').innerHTML = sections.map(section => {
     const {label, graphic} = screens[section];
     return `<button type="button" class="rail-action" data-section="${section}" title="${label}" aria-label="${label}">${icon(graphic)}<span class="rail-label">${label}</span></button>`;
@@ -224,6 +227,9 @@ $('#logout').onclick = () => run(async () => {
 });
 
 const restaurantCities = (rows) => [...new Set(rows.map(row => row.city.trim()))].sort((a, b) => a.localeCompare(b, 'ru'));
+const restaurantHours = ({opens_at, closes_at}) => opens_at && closes_at
+  ? `Сегодня ${opens_at.slice(0, 5)}–${closes_at.slice(0, 5)}${closes_at < opens_at ? ' (+1 день)' : ''}`
+  : 'Сегодня часы работы не указаны';
 
 function setRestaurantUrl(restaurantId, filters = {}, category = '') {
   const url = new URL(location.href);
@@ -253,6 +259,7 @@ async function restoreRestaurantMenu(params) {
 
 async function restaurants(filters = {}, cities) {
   stopMenuScroll();
+  clearInterval(restaurantRefresh);
   setRestaurantUrl();
   const searchId = ++restaurantSearchId;
   const previousView = content.firstElementChild;
@@ -260,14 +267,11 @@ async function restaurants(filters = {}, cities) {
   if (!session || active !== 'restaurants' || searchId !== restaurantSearchId || content.firstElementChild !== previousView) return;
   cities ??= restaurantCities(rows);
   const cards = rows.map(row => {
-    const isOpen = row.status === 'OPEN';
+    const isOpen = row.open_now;
     const cover = row.cover_dish_id == null
       ? `<div class="restaurant-cover restaurant-cover-placeholder" aria-hidden="true">${icon('restaurants')}</div>`
       : `<img class="restaurant-cover" src="/api/dishes/${text(row.cover_dish_id)}/image" alt="" loading="lazy" decoding="async">`;
-    const hours = row.opens_at && row.closes_at
-      ? `Сегодня ${text(row.opens_at.slice(0, 5))}–${text(row.closes_at.slice(0, 5))}${row.closes_at < row.opens_at ? ' (+1 день)' : ''}`
-      : 'Сегодня часы работы не указаны';
-    return `<li class="restaurant-card">
+    return `<li class="restaurant-card" data-restaurant-id="${text(row.id)}">
       ${cover}
       <div class="restaurant-card-body">
         <div class="restaurant-card-heading">
@@ -276,7 +280,7 @@ async function restaurants(filters = {}, cities) {
         </div>
         <div class="restaurant-card-location">
           <p>${addressLabel(row)}</p>
-          <p class="restaurant-hours">${hours}</p>
+          <p class="restaurant-hours">${text(restaurantHours(row))}</p>
         </div>
         <button type="button" class="secondary" data-menu="${text(row.id)}" aria-label="Открыть меню: ${text(row.name)}">Открыть меню</button>
       </div>
@@ -289,10 +293,36 @@ async function restaurants(filters = {}, cities) {
   $('#filters select[name="city"]').onchange = (event) => run(() => restaurants(formData(event.target.form), cities));
   clicks('resetrestaurants', () => restaurants());
   clicks('menu', (id) => menu(rows.find(row => row.id === id), filters, cities));
+  const grid = content.querySelector('.restaurant-grid');
+  if (grid) {
+    const cardsById = new Map([...grid.children].map(card => [Number(card.dataset.restaurantId), card]));
+    restaurantRefresh = setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const updated = await api(`/api/restaurants?${fields(filters)}`);
+        if (!grid.isConnected || searchId !== restaurantSearchId) return;
+        const visible = updated.filter(row => cardsById.has(row.id));
+        visible.forEach((row, index) => {
+          const card = cardsById.get(row.id);
+          const status = card.querySelector('.restaurant-status');
+          const label = row.open_now ? 'Открыт' : 'Закрыт';
+          if (status.textContent !== label) {
+            status.textContent = label;
+            status.classList.toggle('is-open', row.open_now);
+          }
+          const hours = card.querySelector('.restaurant-hours');
+          const schedule = restaurantHours(row);
+          if (hours.textContent !== schedule) hours.textContent = schedule;
+          if (grid.children[index] !== card) grid.insertBefore(card, grid.children[index]);
+        });
+      } catch { /* Retry on the next refresh without interrupting the list. */ }
+    }, 60_000);
+  }
 }
 
 async function menu(restaurant, filters, cities, category = '') {
   stopMenuScroll();
+  clearInterval(restaurantRefresh);
   setRestaurantUrl(restaurant.id, filters, category);
   content.innerHTML = `<section class="restaurant-menu">
     <div class="toolbar">${button('К ресторанам','back',1)}${button('Открыть корзину','gocart',1)}</div>
@@ -321,7 +351,6 @@ async function menu(restaurant, filters, cities, category = '') {
     const target = event.target.closest('[data-add]');
     if (!target) return;
     const id = Number(target.dataset.add);
-    if (restaurant.status !== 'OPEN') { notify('Ресторан сейчас не принимает заказы', true); return; }
     if (cart.restaurant && cart.restaurant.id !== restaurant.id && !window.confirm('Заменить блюда из другого ресторана?')) return;
     if (cart.restaurant?.id !== restaurant.id) cart = {restaurant, items:new Map()};
     const existing = cart.items.get(id);
@@ -409,19 +438,31 @@ const addressLabel = ({city, street, house_number, apartment}) => text([city, st
 async function renderCart() {
   content.innerHTML = '<h1>Корзина</h1>';
   if (!cart.items.size) { content.innerHTML += '<p class="empty">Корзина пуста</p>'; return; }
-  const addresses = await api('/api/addresses');
-  if (active !== 'cart') return;
+  const view = content.firstElementChild;
+  const restaurantId = cart.restaurant.id;
+  const [addresses, delivery] = await Promise.all([
+    api('/api/addresses'), api(`/api/restaurants/${restaurantId}/delivery-options`),
+  ]);
+  if (active !== 'cart' || !view.isConnected) return;
   const items = [...cart.items.values()];
   content.innerHTML += `<h2>${text(cart.restaurant.name)}</h2>` + table(['Блюдо', 'Количество', 'Сумма', ''], items.map(item => [text(item.dish_name), `${button('−','less',item.dish_id)} ${item.quantity} ${button('+','more',item.dish_id)}`, money(item.price * item.quantity), button('Удалить','remove',item.dish_id)]));
   content.innerHTML += `<p class="cart-total">Итого ${money(items.reduce((total,item) => total + item.price * item.quantity, 0))}</p>`;
-  if (addresses.length) {
+  const nextDay = delivery.earliest_slot?.slice(0, 10);
+  if (!delivery.can_order_now && !nextDay) {
+    content.innerHTML += '<p class="empty">Ресторан сейчас не принимает заказы. Доступного времени доставки пока нет.</p>';
+  } else if (addresses.length) {
     const draft = cart.checkout ?? {};
+    const minDay = delivery.can_order_now ? delivery.today : nextDay;
+    const selectedDay = draft.delivery_day && draft.delivery_day >= minDay ? draft.delivery_day
+      : delivery.can_order_now ? '' : nextDay;
+    const deliveryHint = delivery.can_order_now ? 'Оставь дату пустой для доставки как можно скорее.'
+      : 'Ресторан закрыт. Можно оформить заказ на ближайшее доступное время.';
     const addressOptions = addresses.map(address => option(address.id, [address.city,address.street,address.house_number,address.apartment && `кв. ${address.apartment}`].filter(Boolean).join(', '), draft.address_id)).join('');
     content.innerHTML += `<form id="checkout" class="checkout-form" autocomplete="off">
       ${select('Адрес доставки','address_id',addressOptions)}
       <div class="delivery-schedule">
-        <label>Дата доставки <small>Необязательно. Оставь пустым для доставки как можно скорее.</small>
-          <input type="date" name="delivery_day" value="${text(draft.delivery_day ?? '')}">
+        <label>Дата доставки <small>${deliveryHint}</small>
+          <input type="date" name="delivery_day" min="${text(minDay)}" value="${text(selectedDay)}" ${delivery.can_order_now ? '' : 'required'}>
         </label>
         <label>Время доставки <small>По Минску</small><select name="scheduled_for" disabled></select></label>
         <small class="schedule-message" role="status"></small>
@@ -438,15 +479,17 @@ async function renderCart() {
     checkout.elements.payment_method.onchange = event => { $('#payment-note').hidden = event.target.value !== 'ONLINE'; };
     dayInput.onchange = () => {
       cart.checkout = {...formData(checkout), scheduled_for:''};
-      run(() => fillDeliverySlots(checkout, cart.restaurant.id));
+      run(() => fillDeliverySlots(checkout, restaurantId, '', !delivery.can_order_now));
     };
     checkout.onsubmit = (event) => {
       event.preventDefault();
       submitOnce(event.currentTarget, async () => {
         const data = formData(event.target);
-        if (data.delivery_day && !data.scheduled_for) throw new Error('Выбери доступное время доставки или очисти дату');
+        if ((!delivery.can_order_now || data.delivery_day) && !data.scheduled_for) {
+          throw new Error('Выбери доступное время доставки');
+        }
         const order = await api('/api/orders', 'POST', {
-          restaurant_id:cart.restaurant.id, address_id:Number(data.address_id),
+          restaurant_id:restaurantId, address_id:Number(data.address_id),
           items:items.map(item => ({dish_id:item.dish_id, quantity:item.quantity})),
           scheduled_for:data.scheduled_for || null, comment:data.comment.trim() || null, payment_method:data.payment_method,
         });
@@ -456,7 +499,8 @@ async function renderCart() {
         await navigate('myorders');
       });
     };
-    run(() => fillDeliverySlots(checkout, cart.restaurant.id, draft.scheduled_for));
+    const selectedSlot = draft.delivery_day === selectedDay ? draft.scheduled_for : '';
+    run(() => fillDeliverySlots(checkout, restaurantId, selectedSlot, !delivery.can_order_now));
   } else {
     content.innerHTML += `<p>Для оформления заказа добавь адрес доставки.</p>${button('Мои адреса','addresspage',1,true)}`;
     clicks('addresspage', () => navigate('addresses'));
@@ -471,7 +515,7 @@ async function renderCart() {
   });
 }
 
-async function fillDeliverySlots(form, restaurantId, selected = '') {
+async function fillDeliverySlots(form, restaurantId, selected = '', selectFirst = false) {
   const day = form.elements.delivery_day.value;
   const choices = form.elements.scheduled_for;
   const message = form.querySelector('.schedule-message');
@@ -481,7 +525,8 @@ async function fillDeliverySlots(form, restaurantId, selected = '') {
   if (!day) return;
   const slots = await api(`/api/restaurants/${restaurantId}/delivery-slots?${fields({day})}`);
   if (!form.isConnected || day !== form.elements.delivery_day.value) return;
-  choices.innerHTML += slots.map(slot => option(slot,slot.slice(11,16),selected)).join('');
+  const selectedSlot = slots.includes(selected) ? selected : selectFirst ? slots[0] : '';
+  choices.innerHTML += slots.map(slot => option(slot,slot.slice(11,16),selectedSlot)).join('');
   choices.disabled = slots.length === 0;
   message.textContent = slots.length ? '' : 'На эту дату нет доступного времени доставки.';
 }
@@ -769,6 +814,73 @@ async function auditLog(filters = {}, page = 1) {
   clicks('reset', () => auditLog());
 }
 
+const weekdays = ['Понедельник','Вторник','Среда','Четверг','Пятница','Суббота','Воскресенье'];
+
+async function adminRestaurants(filters = {}) {
+  const rows = await api(`/api/restaurants?${fields(filters)}`);
+  if (active !== 'adminrestaurants') return;
+  content.innerHTML = `<h1>Рестораны</h1><form id="filters" class="toolbar">
+    ${field('Название ресторана','search',filters.search ?? '', 'type="search" maxlength="100"')}
+    <button type="submit">Найти</button>${button('Сбросить','resetrestaurants',1)}
+  </form>` + table(['Ресторан','Адрес','Приём заказов','Сейчас','Действие'], rows.map(row => [
+    text(row.name), addressLabel(row), row.status === 'OPEN' ? 'Включён' : 'Отключён',
+    row.open_now ? 'Открыт' : 'Закрыт', button('Управлять','managerestaurant',row.id),
+  ]));
+  filter(adminRestaurants);
+  clicks('resetrestaurants', () => adminRestaurants());
+  clicks('managerestaurant', (id) => restaurantSettings(id, filters));
+}
+
+async function restaurantSettings(id, filters) {
+  const {restaurant, hours, stats: totals} = await api(`/api/admin/restaurants/${id}`);
+  if (active !== 'adminrestaurants') return;
+  const schedule = new Map(hours.map(entry => [entry.weekday, entry]));
+  const statusOptions = option('OPEN','Приём включён',restaurant.status) + option('CLOSED','Приём отключён',restaurant.status);
+  const timeInput = (name, label, value, disabled) => {
+    const minutePrecision = /^\d{2}:\d{2}(:00)?$/.test(value);
+    return `<input type="time" name="${name}" aria-label="${text(label)}" value="${text(minutePrecision ? value.slice(0,5) : value)}" step="${minutePrecision ? '60' : 'any'}" required ${disabled ? 'disabled' : ''}>`;
+  };
+  const hourRows = weekdays.map((name, index) => {
+    const day = index + 1;
+    const entry = schedule.get(day);
+    return `<div class="restaurant-hours-row">
+      <label class="check-label"><input type="checkbox" name="working_${day}" ${entry ? 'checked' : ''}> ${name}</label>
+      ${timeInput(`opens_${day}`, `${name}, открытие`, entry?.opens_at ?? '09:00', !entry)}
+      ${timeInput(`closes_${day}`, `${name}, закрытие`, entry?.closes_at ?? '22:00', !entry)}
+    </div>`;
+  }).join('');
+  const statistics = totals
+    ? `<dl class="profile-details">
+      <div><dt>Завершённые заказы</dt><dd>${text(totals.completed_orders)}</dd></div>
+      <div><dt>Общая сумма</dt><dd>${money(totals.total_amount)}</dd></div>
+      <div><dt>Средний чек</dt><dd>${totals.average_amount == null ? '—' : money(totals.average_amount)}</dd></div>
+    </dl>` : '<p>Статистика появится после обновления в разделе «Статистика».</p>';
+  edit(restaurant.name, `
+    <p class="muted restaurant-settings-address">${addressLabel(restaurant)}</p>
+    ${select('Приём заказов','status',statusOptions)}
+    <fieldset class="restaurant-settings-hours">
+      <legend>Часы работы</legend>
+      <div class="restaurant-hours-row restaurant-hours-head" aria-hidden="true"><span>Рабочий день</span><span>Открытие</span><span>Закрытие</span></div>
+      ${hourRows}
+      <small>Если закрытие раньше открытия, смена заканчивается на следующий день.</small>
+    </fieldset>
+    <section class="profile-summary"><h3>Статистика ресторана</h3>${statistics}</section>`,
+    async (data) => {
+      const hours = weekdays.flatMap((_, index) => {
+        const day = index + 1;
+        return data[`working_${day}`] ? [{weekday:day, opens_at:data[`opens_${day}`], closes_at:data[`closes_${day}`]}] : [];
+      });
+      await api(`/api/admin/restaurants/${id}`,'PUT',{status:data.status,hours});
+      await adminRestaurants(filters);
+      notify('Настройки ресторана сохранены');
+    }, 'Сохранить', 'drawer');
+  editor.querySelectorAll('.restaurant-hours-row input[type=checkbox]').forEach(checkbox => {
+    checkbox.onchange = () => checkbox.closest('.restaurant-hours-row').querySelectorAll('input[type=time]').forEach(input => {
+      input.disabled = !checkbox.checked;
+    });
+  });
+}
+
 async function stats() {
   const rows = await api('/api/admin/stats');
   if (active !== 'stats') return;
@@ -778,7 +890,7 @@ async function stats() {
 
 const screens = {
   restaurants:{label:'Рестораны',graphic:'restaurants',render:restaurants}, cart:{label:'Корзина',graphic:'cart',render:renderCart}, myorders:{label:'Мои заказы',graphic:'orders',render:myOrders}, addresses:{label:'Мои адреса',graphic:'address',render:addresses},
-  adminorders:{label:'Заказы',graphic:'orders',render:adminOrders}, queue:{label:'К назначению',graphic:'queue',render:queue}, dishes:{label:'Блюда',graphic:'dishes',render:adminDishes}, users:{label:'Пользователи',graphic:'users',render:adminUsers}, audit:{label:'Журнал действий',graphic:'audit',render:auditLog}, stats:{label:'Статистика',graphic:'stats',render:stats},
+  adminorders:{label:'Заказы',graphic:'orders',render:adminOrders}, queue:{label:'К назначению',graphic:'queue',render:queue}, adminrestaurants:{label:'Рестораны',graphic:'restaurants',render:adminRestaurants}, dishes:{label:'Блюда',graphic:'dishes',render:adminDishes}, users:{label:'Пользователи',graphic:'users',render:adminUsers}, audit:{label:'Журнал действий',graphic:'audit',render:auditLog}, stats:{label:'Статистика',graphic:'stats',render:stats},
   courier:{label:'Профиль',graphic:'profile',render:courierProfile},
 };
 

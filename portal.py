@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, time, timedelta
 from decimal import Decimal
 from secrets import compare_digest
 from typing import Literal
@@ -7,13 +7,27 @@ from typing import Literal
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, Field, NaiveDatetime, field_validator
+from pydantic import BaseModel, Field, NaiveDatetime, field_validator, model_validator
 
 from dish_photos import decode_photo, save_photo
 
 
 PAGE_SIZE = 25
 MAX_PAGE = 100_000
+MINSK_NOW = "CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Minsk'"
+RESTAURANT_OPEN_NOW = """
+    r.status = 'OPEN' AND EXISTS (
+        SELECT 1 FROM public.restaurant_hours hours
+        WHERE hours.restaurant_id = r.id AND (
+            (hours.weekday = EXTRACT(ISODOW FROM clock.local_now)
+             AND clock.local_now::time >= hours.opens_at
+             AND (hours.closes_at < hours.opens_at OR clock.local_now::time < hours.closes_at))
+            OR (hours.closes_at < hours.opens_at
+                AND hours.weekday = EXTRACT(ISODOW FROM clock.local_now - INTERVAL '1 day')
+                AND clock.local_now::time < hours.closes_at)
+        )
+    )
+"""
 
 
 def courier_deliveries(db, courier_id):
@@ -52,10 +66,23 @@ def read_page(db, sql, parameters, page, *, order_by, page_size=PAGE_SIZE):
     return {"items": rows, "page": page, "total_pages": total_pages, "has_next": page < total_pages}
 
 
-def delivery_slots(db, restaurant_id, day):
-    return db.execute("""
+def restaurant_order_state(db, restaurant_id, *, lock=False):
+    if lock:
+        # Read the schedule after any concurrent restaurant settings update commits.
+        db.execute("SELECT id FROM public.restaurant WHERE id = %s FOR SHARE", (restaurant_id,))
+    return db.execute(f"""
+        SELECT r.status, clock.local_now, {RESTAURANT_OPEN_NOW} AS open_now
+        FROM public.restaurant r CROSS JOIN (SELECT {MINSK_NOW} AS local_now) clock
+        WHERE r.id = %s
+    """, (restaurant_id,)).fetchone()
+
+
+def delivery_slots(db, restaurant_id, first_day, last_day=None):
+    last_day = last_day or first_day
+    return db.execute(f"""
         WITH requested_days AS (
-            SELECT %s::date AS day UNION ALL SELECT %s::date - 1
+            SELECT d.day::date AS day
+            FROM generate_series((%s::date - 1)::timestamp, %s::date::timestamp, INTERVAL '1 day') AS d(day)
         ), windows AS (
             SELECT d.day + h.opens_at + INTERVAL '30 minutes' AS first_slot,
                    d.day + h.closes_at - INTERVAL '30 minutes' +
@@ -67,9 +94,9 @@ def delivery_slots(db, restaurant_id, day):
         SELECT DISTINCT slots.start_at
         FROM windows w
         CROSS JOIN LATERAL generate_series(w.first_slot, w.last_slot, INTERVAL '30 minutes') AS slots(start_at)
-        WHERE slots.start_at::date = %s AND slots.start_at > LOCALTIMESTAMP
+        WHERE slots.start_at::date BETWEEN %s AND %s AND slots.start_at > ({MINSK_NOW})
         ORDER BY slots.start_at
-    """, (day, day, restaurant_id, day)).fetchall()
+    """, (first_day, last_day, restaurant_id, first_day, last_day)).fetchall()
 
 
 def install_portal(app, get_connection, verify_password):
@@ -184,8 +211,10 @@ def install_portal(app, get_connection, verify_password):
         with database() as db:
             term = search.strip()
             city = city.strip()
-            return db.execute("""
+            order_by = "open_now DESC, r.name, r.id" if user["role"] == "customer" else "r.name, r.id"
+            return db.execute(f"""
                 SELECT r.id, r.name, r.city, r.street, r.house_number, r.status,
+                       {RESTAURANT_OPEN_NOW} AS open_now,
                        h.opens_at, h.closes_at,
                        CASE WHEN %s THEN (
                            SELECT m.dish_id
@@ -200,12 +229,25 @@ def install_portal(app, get_connection, verify_password):
                            LIMIT 1
                        ) END AS cover_dish_id
                 FROM public.restaurant r
+                CROSS JOIN (SELECT {MINSK_NOW} AS local_now) clock
                 LEFT JOIN public.restaurant_hours h ON h.restaurant_id = r.id
-                    AND h.weekday = EXTRACT(ISODOW FROM CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Minsk')
+                    AND h.weekday = EXTRACT(ISODOW FROM clock.local_now)
                 WHERE (%s = '' OR strpos(lower(r.name), lower(%s)) > 0)
                   AND (%s = '' OR lower(btrim(r.city)) = lower(%s))
-                ORDER BY r.name, r.id
+                ORDER BY {order_by}
             """, (include_cover, term, term, city, city)).fetchall()
+
+    @api.get("/restaurants/{restaurant_id}/delivery-options")
+    def restaurant_delivery_options(restaurant_id: int, user=Depends(require_customer)):
+        with database() as db:
+            restaurant = restaurant_order_state(db, restaurant_id)
+            if restaurant is None:
+                raise HTTPException(404, "Ресторан не найден")
+            today = restaurant["local_now"].date()
+            accepts_orders = restaurant["status"] == "OPEN"
+            slots = delivery_slots(db, restaurant_id, today, today + timedelta(days=7)) if accepts_orders else []
+            return {"today": today, "can_order_now": restaurant["open_now"],
+                    "earliest_slot": slots[0]["start_at"] if slots else None}
 
     @api.get("/restaurants/{restaurant_id}/delivery-slots")
     def restaurant_delivery_slots(restaurant_id: int, day: date, user=Depends(require_customer)):
@@ -254,17 +296,18 @@ def install_portal(app, get_connection, verify_password):
         if len(quantities) != len(data.items):
             raise HTTPException(422, "Каждое блюдо должно присутствовать в заказе один раз")
         with database() as db:
-            if data.scheduled_for is not None and db.execute(
-                "SELECT %s::timestamp < LOCALTIMESTAMP AS is_past", (data.scheduled_for,)
-            ).fetchone()["is_past"]:
-                raise HTTPException(422, "Время доставки уже прошло")
             address = db.execute("SELECT id FROM public.delivery_address WHERE id = %s AND customer_id = %s FOR SHARE", (data.address_id, user["customer_id"])).fetchone()
             if not address:
                 raise HTTPException(404, "Адрес доставки не найден")
-            restaurant = db.execute("SELECT status FROM public.restaurant WHERE id = %s FOR SHARE", (data.restaurant_id,)).fetchone()
+            restaurant = restaurant_order_state(db, data.restaurant_id, lock=True)
             if not restaurant or restaurant["status"] != "OPEN":
                 raise HTTPException(409, "Ресторан сейчас не принимает заказы")
-            if data.scheduled_for is not None:
+            if data.scheduled_for is None:
+                if not restaurant["open_now"]:
+                    raise HTTPException(409, "Ресторан сейчас закрыт. Выбери доступную дату и время доставки")
+            else:
+                if data.scheduled_for <= restaurant["local_now"]:
+                    raise HTTPException(422, "Время доставки уже прошло")
                 slots = delivery_slots(db, data.restaurant_id, data.scheduled_for.date())
                 if data.scheduled_for not in {row["start_at"] for row in slots}:
                     raise HTTPException(422, "Выбери доступное время доставки по расписанию ресторана")
@@ -621,6 +664,48 @@ def install_portal(app, get_connection, verify_password):
                 FROM public.audit_log al LEFT JOIN public.account a ON a.id = al.account_id
             """ + predicate, values, page, order_by="al.occurred_at DESC, al.id DESC")
 
+    @api.get("/admin/restaurants/{restaurant_id}")
+    def admin_restaurant(restaurant_id: int, user=Depends(require_admin)):
+        with database() as db:
+            restaurant = db.execute("""
+                SELECT id, name, city, street, house_number, status
+                FROM public.restaurant WHERE id = %s
+            """, (restaurant_id,)).fetchone()
+            if restaurant is None:
+                raise HTTPException(404, "Ресторан не найден")
+            hours = db.execute("""
+                SELECT weekday, opens_at, closes_at FROM public.restaurant_hours
+                WHERE restaurant_id = %s ORDER BY weekday
+            """, (restaurant_id,)).fetchall()
+            stats = db.execute("""
+                SELECT completed_orders, total_amount, average_amount
+                FROM public.mv_restaurant_order_stats WHERE restaurant_id = %s
+            """, (restaurant_id,)).fetchone()
+            return {"restaurant": restaurant, "hours": hours, "stats": stats}
+
+    @api.put("/admin/restaurants/{restaurant_id}")
+    def update_restaurant(restaurant_id: int, settings: RestaurantSettings, user=Depends(require_admin)):
+        with database() as db:
+            restaurant = db.execute("""
+                UPDATE public.restaurant SET status = %s WHERE id = %s RETURNING name
+            """, (settings.status, restaurant_id)).fetchone()
+            if restaurant is None:
+                raise HTTPException(404, "Ресторан не найден")
+            db.execute("""
+                DELETE FROM public.restaurant_hours
+                WHERE restaurant_id = %s AND NOT (weekday = ANY(%s::smallint[]))
+            """, (restaurant_id, [entry.weekday for entry in settings.hours]))
+            with db.cursor() as cursor:
+                cursor.executemany("""
+                    INSERT INTO public.restaurant_hours (restaurant_id, weekday, opens_at, closes_at)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (restaurant_id, weekday) DO UPDATE
+                    SET opens_at = excluded.opens_at, closes_at = excluded.closes_at
+                """, [(restaurant_id, entry.weekday, entry.opens_at, entry.closes_at) for entry in settings.hours])
+            audit(db, user["id"], "UPDATE", "restaurant", restaurant_id,
+                  f"Изменены расписание и статус ресторана «{restaurant['name']}»")
+        return {"ok": True}
+
     @api.get("/admin/stats")
     def stats(user=Depends(require_admin)):
         with database() as db:
@@ -670,6 +755,32 @@ def save_profile(db, account_id, role, data):
         ON CONFLICT (account_id) DO UPDATE SET last_name = EXCLUDED.last_name,
             first_name = EXCLUDED.first_name, patronymic = EXCLUDED.patronymic, transport = EXCLUDED.transport
     """, (*name, data.transport))
+
+
+class RestaurantHours(BaseModel):
+    weekday: int = Field(ge=1, le=7)
+    opens_at: time
+    closes_at: time
+
+    @model_validator(mode="after")
+    def validate_times(self):
+        if self.opens_at.tzinfo is not None or self.closes_at.tzinfo is not None:
+            raise ValueError("Укажи местное время без часового пояса")
+        if self.opens_at == self.closes_at:
+            raise ValueError("Время открытия и закрытия должно различаться")
+        return self
+
+
+class RestaurantSettings(BaseModel):
+    status: Literal["OPEN", "CLOSED"]
+    hours: list[RestaurantHours] = Field(max_length=7)
+
+    @field_validator("hours")
+    @classmethod
+    def unique_weekdays(cls, hours):
+        if len({entry.weekday for entry in hours}) != len(hours):
+            raise ValueError("Для каждого дня укажи только один интервал")
+        return hours
 
 
 class CourierAvailability(BaseModel):
