@@ -9,6 +9,8 @@ const statusNames = {CREATED:'Новый', CONFIRMED:'Подтверждён', P
 const roleNames = {admin:'Администратор', customer:'Клиент', courier:'Курьер'};
 const actionNames = {LOGIN:'Вход', CREATE:'Добавление', UPDATE:'Изменение', DELETE:'Удаление', ASSIGN:'Назначение', REFRESH:'Пересчёт'};
 const transportNames = {car:'Автомобиль', bicycle:'Велосипед', scooter:'Скутер', on_foot:'Пешком'};
+const paymentMethods = {CASH:'Наличными при получении', CARD:'Картой при получении', ONLINE:'Онлайн'};
+const paymentStatuses = {PENDING:'Ожидает оплаты', PAID:'Оплачено', FAILED:'Оплата не прошла', REFUNDED:'Возврат выполнен'};
 const iconPaths = {
   orders:'M8 4H5a1 1 0 0 0-1 1v15h16V5a1 1 0 0 0-1-1h-3 M8 3h8v4H8z M8 12h8 M8 16h6',
   queue:'M3 7h12v10H3z M15 11h3l3 3v3h-6 M7 19h.01 M17 19h.01 M7 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4 M17 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4',
@@ -29,6 +31,25 @@ let session;
 let cart = {restaurant: null, items: new Map()};
 let active;
 let noticeTimer;
+
+function restoreCart(login) {
+  try {
+    const stored = JSON.parse(localStorage.getItem(`delivery.cart.${login}`));
+    if (stored?.restaurant?.id && Array.isArray(stored.items)) {
+      return {restaurant:stored.restaurant, items:new Map(stored.items.map(item => [item.dish_id,item]))};
+    }
+  } catch { /* A missing or inaccessible browser store leaves the cart empty. */ }
+  return {restaurant:null, items:new Map()};
+}
+
+function saveCart() {
+  if (session?.role !== 'customer') return;
+  try {
+    const key = `delivery.cart.${session.login}`;
+    if (cart.items.size) localStorage.setItem(key, JSON.stringify({restaurant:cart.restaurant, items:[...cart.items.values()]}));
+    else localStorage.removeItem(key);
+  } catch { /* The current cart stays usable in memory. */ }
+}
 
 class RequestError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -106,6 +127,15 @@ function edit(title, body, save, buttonText = 'Сохранить', presentation
   dialog.showModal();
 }
 
+function showDetails(title, body) {
+  dialog.classList.add('drawer');
+  dialog.setAttribute('aria-labelledby','editor-title');
+  editor.innerHTML = `<h2 id="editor-title">${text(title)}</h2>${body}<div><button type="button" class="secondary" id="close-details">Закрыть</button></div>`;
+  editor.onsubmit = event => event.preventDefault();
+  $('#close-details').onclick = () => dialog.close();
+  dialog.showModal();
+}
+
 function submitOnce(form, action) {
   const submit = form.querySelector('[type=submit]');
   if (submit.disabled) return;
@@ -136,6 +166,7 @@ async function navigate(section) {
 
 async function signedIn(account) {
   session = account;
+  if (account.role === 'customer') cart = restoreCart(account.login);
   $('#login-screen').hidden = true;
   $('#workspace').hidden = false;
   const roleLabel = roleNames[account.role] ?? account.role;
@@ -162,10 +193,12 @@ $('#login-form').onsubmit = (event) => {
 
 $('#logout').onclick = () => run(async () => { await api('/api/logout', 'POST'); showLogin(); });
 
-async function restaurants() {
-  const rows = await api('/api/restaurants');
+async function restaurants(filters = {}) {
+  const rows = await api(`/api/restaurants?${fields(filters)}`);
   if (active !== 'restaurants') return;
-  content.innerHTML = '<h1>Рестораны</h1>' + table(['Ресторан', 'Адрес', 'Статус', ''], rows.map(row => [text(row.name), addressLabel(row), row.status === 'OPEN' ? 'Открыт' : 'Закрыт', button('Открыть меню', 'menu', row.id)]));
+  content.innerHTML = `<h1>Рестораны</h1><form id="filters" class="toolbar">${field('Название ресторана','search',filters.search ?? '', 'type="search" maxlength="100"')}<button type="submit">Найти</button>${button('Сбросить','resetrestaurants',1)}</form>` + table(['Ресторан', 'Адрес', 'Статус', ''], rows.map(row => [text(row.name), addressLabel(row), row.status === 'OPEN' ? 'Открыт' : 'Закрыт', button('Открыть меню', 'menu', row.id)]));
+  filter(restaurants);
+  clicks('resetrestaurants', () => restaurants());
   clicks('menu', (id) => menu(rows.find(row => row.id === id)));
 }
 
@@ -173,7 +206,7 @@ async function menu(restaurant) {
   const dishes = await api(`/restaurants/${restaurant.id}/menu`);
   if (active !== 'restaurants') return;
   content.innerHTML = `<div class="toolbar">${button('К ресторанам','back',1)}${button('Открыть корзину','gocart',1)}</div><h1>${text(restaurant.name)}</h1>` + table(['Блюдо', 'Категория', 'Цена', ''], dishes.map(dish => [`<div class="dish-cell">${dishPhoto(dish)}<div><strong>${text(dish.dish_name)}</strong><br><small>${text(dish.description)}</small></div></div>`, text(dish.category_name), money(dish.price), button('Добавить', 'add', dish.dish_id)]));
-  clicks('back', restaurants);
+  clicks('back', () => restaurants());
   clicks('gocart', () => navigate('cart'));
   clicks('add', (id) => {
     if (restaurant.status !== 'OPEN') { notify('Ресторан сейчас не принимает заказы', true); return; }
@@ -182,6 +215,7 @@ async function menu(restaurant) {
     const existing = cart.items.get(id);
     const dish = dishes.find(entry => entry.dish_id === id);
     cart.items.set(id, {...dish, quantity:Math.min(99, (existing?.quantity ?? 0) + 1)});
+    saveCart();
     notify(`${dish.dish_name} · в корзине ${cart.items.get(id).quantity}`);
   });
 }
@@ -197,27 +231,75 @@ async function renderCart() {
   content.innerHTML += `<h2>${text(cart.restaurant.name)}</h2>` + table(['Блюдо', 'Количество', 'Сумма', ''], items.map(item => [text(item.dish_name), `${button('−','less',item.dish_id)} ${item.quantity} ${button('+','more',item.dish_id)}`, money(item.price * item.quantity), button('Удалить','remove',item.dish_id)]));
   content.innerHTML += `<p class="cart-total">Итого ${money(items.reduce((total,item) => total + item.price * item.quantity, 0))}</p>`;
   if (addresses.length) {
-    content.innerHTML += `<form id="checkout" class="toolbar">${select('Адрес доставки','address_id',addresses.map(address => option(address.id, [address.city,address.street,address.house_number,address.apartment && `кв. ${address.apartment}`].filter(Boolean).join(', '))).join(''))}<button type="submit">Оформить заказ</button></form>`;
-    $('#checkout').onsubmit = (event) => {
+    const draft = cart.checkout ?? {};
+    const addressOptions = addresses.map(address => option(address.id, [address.city,address.street,address.house_number,address.apartment && `кв. ${address.apartment}`].filter(Boolean).join(', '), draft.address_id)).join('');
+    content.innerHTML += `<form id="checkout" class="checkout-form" autocomplete="off">
+      ${select('Адрес доставки','address_id',addressOptions)}
+      <div class="delivery-schedule">
+        <label>Дата доставки <small>Необязательно. Оставь пустым для доставки как можно скорее.</small>
+          <input type="date" name="delivery_day" value="${text(draft.delivery_day ?? '')}">
+        </label>
+        <label>Время доставки <small>По Минску</small><select name="scheduled_for" disabled></select></label>
+        <small class="schedule-message" role="status"></small>
+      </div>
+      <label>Способ оплаты<select name="payment_method" required>
+        ${option('','Выбери способ',draft.payment_method ?? '')}${Object.entries(paymentMethods).map(([key,label]) => option(key,label,draft.payment_method)).join('')}
+      </select><small id="payment-note" ${draft.payment_method === 'ONLINE' ? '' : 'hidden'}>В учебном приложении онлайн-оплата не списывает деньги.</small></label>
+      <label>Комментарий к заказу <small>Необязательно</small><textarea name="comment" maxlength="500" rows="3">${text(draft.comment ?? '')}</textarea></label>
+      <div><button type="submit">Оформить заказ</button></div>
+    </form>`;
+    const checkout = $('#checkout');
+    const dayInput = checkout.elements.delivery_day;
+    checkout.oninput = () => { cart.checkout = formData(checkout); };
+    checkout.elements.payment_method.onchange = event => { $('#payment-note').hidden = event.target.value !== 'ONLINE'; };
+    dayInput.onchange = () => {
+      cart.checkout = {...formData(checkout), scheduled_for:''};
+      run(() => fillDeliverySlots(checkout, cart.restaurant.id));
+    };
+    checkout.onsubmit = (event) => {
       event.preventDefault();
       submitOnce(event.currentTarget, async () => {
-        const order = await api('/api/orders', 'POST', {restaurant_id:cart.restaurant.id, address_id:Number(formData(event.target).address_id), items:items.map(item => ({dish_id:item.dish_id, quantity:item.quantity}))});
+        const data = formData(event.target);
+        if (data.delivery_day && !data.scheduled_for) throw new Error('Выбери доступное время доставки или очисти дату');
+        const order = await api('/api/orders', 'POST', {
+          restaurant_id:cart.restaurant.id, address_id:Number(data.address_id),
+          items:items.map(item => ({dish_id:item.dish_id, quantity:item.quantity})),
+          scheduled_for:data.scheduled_for || null, comment:data.comment.trim() || null, payment_method:data.payment_method,
+        });
         cart = {restaurant:null, items:new Map()};
+        saveCart();
         notify(`Заказ №${order.id} оформлен`);
         await navigate('myorders');
       });
     };
+    run(() => fillDeliverySlots(checkout, cart.restaurant.id, draft.scheduled_for));
   } else {
     content.innerHTML += `<p>Для оформления заказа добавь адрес доставки.</p>${button('Мои адреса','addresspage',1,true)}`;
     clicks('addresspage', () => navigate('addresses'));
   }
-  clicks('remove', (id) => { cart.items.delete(id); return renderCart(); });
+  clicks('remove', (id) => { cart.items.delete(id); saveCart(); return renderCart(); });
   for (const [action, change] of [['less',-1],['more',1]]) clicks(action, (id) => {
     const item = cart.items.get(id);
     item.quantity = Math.min(99, item.quantity + change);
     if (item.quantity < 1) cart.items.delete(id);
+    saveCart();
     return renderCart();
   });
+}
+
+async function fillDeliverySlots(form, restaurantId, selected = '') {
+  const day = form.elements.delivery_day.value;
+  const choices = form.elements.scheduled_for;
+  const message = form.querySelector('.schedule-message');
+  choices.disabled = true;
+  choices.innerHTML = option('', day ? 'Выбери время' : 'Как можно скорее', '');
+  message.textContent = day ? 'Загрузка времени…' : '';
+  if (!day) return;
+  const slots = await api(`/api/restaurants/${restaurantId}/delivery-slots?${fields({day})}`);
+  if (!form.isConnected || day !== form.elements.delivery_day.value) return;
+  choices.innerHTML += slots.map(slot => option(slot,slot.slice(11,16),selected)).join('');
+  choices.disabled = slots.length === 0;
+  message.textContent = slots.length ? '' : 'На эту дату нет доступного времени доставки.';
 }
 
 async function addresses() {
@@ -231,25 +313,35 @@ async function addresses() {
   }));
 }
 
-const orderCells = (order) => [text(order.id), text(order.restaurant_name), timestamp(order.created_at), tag(order.status), money(order.total_amount)];
-const orderHeads = ['Заказ', 'Ресторан', 'Создан', 'Статус', 'Сумма'];
-async function myOrders() {
-  const rows = await api('/api/orders');
-  if (active === 'myorders') content.innerHTML = '<h1>Мои заказы</h1>' + table(orderHeads, rows.map(orderCells));
+const paymentCell = (order) => order.payment_method ? `${text(paymentMethods[order.payment_method] ?? order.payment_method)}<br><small>${text(paymentStatuses[order.payment_status] ?? order.payment_status)}</small>` : '—';
+const orderCells = (order) => [text(order.id), text(order.restaurant_name), timestamp(order.created_at), tag(order.status), money(order.total_amount), paymentCell(order), order.scheduled_for ? timestamp(order.scheduled_for) : 'Как можно скорее', `<span class="order-comment">${text(order.comment)}</span>`];
+const orderHeads = ['Заказ', 'Ресторан', 'Создан', 'Статус', 'Сумма', 'Оплата', 'Время доставки', 'Комментарий'];
+function pagination(result, changePage) {
+  content.insertAdjacentHTML('beforeend', `<nav class="pagination" aria-label="Страницы результатов">${result.page > 1 ? button('Назад','resultpage',result.page - 1) : ''}<span>Страница ${result.page}</span>${result.has_next ? button('Дальше','resultpage',result.page + 1) : ''}</nav>`);
+  clicks('resultpage', async (page) => { await changePage(page); window.scrollTo({top:0}); });
 }
 
-async function adminOrders(filters = {}) {
-  const rows = await api(`/api/admin/orders?${fields(filters)}`);
+async function myOrders(page = 1) {
+  const result = await api(`/api/orders?${fields({page})}`);
+  if (active !== 'myorders') return;
+  content.innerHTML = '<h1>Мои заказы</h1>' + table(orderHeads, result.items.map(orderCells));
+  pagination(result, myOrders);
+}
+
+async function adminOrders(filters = {}, page = 1) {
+  const result = await api(`/api/admin/orders?${fields({...filters,page})}`);
+  const rows = result.items;
   if (active !== 'adminorders') return;
   const choices = option('', 'Все статусы', filters.status ?? '') + Object.keys(statusNames).slice(0,7).map(id => option(id,statusNames[id],filters.status)).join('');
   const transitions = {CREATED:['CONFIRMED','CANCELLED'], CONFIRMED:['PREPARING','CANCELLED'], PREPARING:['READY','CANCELLED'], READY:['CANCELLED'], DELIVERING:['COMPLETED']};
   content.innerHTML = `<h1>Заказы</h1><form id="filters" class="toolbar">${field('Номер заказа','order_id',filters.order_id ?? '', 'type="number" min="1"')}${select('Статус','status',choices)}<button type="submit">Найти</button></form>` + table([...orderHeads, 'Действие'], rows.map(row => [...orderCells(row), transitions[row.status] ? button('Изменить статус','editorder',row.id) : '—']));
   filter(adminOrders);
+  pagination(result, (next) => adminOrders(filters,next));
   clicks('editorder', (id) => {
     const order = rows.find(row => row.id === id);
     edit(`Заказ №${id}`, select('Новый статус','status',transitions[order.status].map(value => option(value,statusNames[value])).join('')), async (data) => {
       await api(`/api/admin/orders/${id}`,'PATCH',data);
-      await adminOrders(filters);
+      await adminOrders(filters,page);
       notify('Статус изменён');
     });
   });
@@ -259,13 +351,20 @@ function filter(callback) {
   $('#filters').onsubmit = (event) => { event.preventDefault(); submitOnce(event.currentTarget, () => callback(formData(event.target))); };
 }
 
-async function queue() {
-  const [rows,couriers] = await Promise.all([api('/api/admin/queue'),api('/api/admin/couriers')]);
+async function queue(filters = {}) {
+  const sortOptions = {scheduled:'По времени доставки', number_asc:'Номер по возрастанию', number_desc:'Номер по убыванию'};
+  const [rows,couriers] = await Promise.all([api(`/api/admin/queue?${fields(filters)}`),api('/api/admin/couriers')]);
   if (active !== 'queue') return;
-  content.innerHTML = '<h1>К назначению</h1>' + table(['Заказ','Ресторан','Адрес доставки','Ко времени','Сумма','Действие'], rows.map(row => [text(row.order_id),text(row.restaurant_name),addressLabel(row),timestamp(row.scheduled_for),money(row.total_amount),couriers.length ? button('Назначить','assign',row.order_id,true) : 'Нет свободных курьеров']));
+  content.innerHTML = `<h1>К назначению</h1><form id="filters" class="toolbar">
+    ${field('Номер заказа','order_id',filters.order_id ?? '', 'type="number" min="1" max="2147483647"')}
+    ${select('Сортировка','sort',Object.entries(sortOptions).map(([key,label]) => option(key,label,filters.sort ?? 'scheduled')).join(''))}
+    <button type="submit">Применить</button>${button('Сбросить','resetqueue',1)}
+  </form>` + (filters.order_id && !rows.length ? '<p class="empty">Этот заказ сейчас не в очереди назначения</p>' : table(['Заказ','Ресторан','Адрес доставки','Ко времени','Сумма','Действие'], rows.map(row => [text(row.order_id),text(row.restaurant_name),addressLabel(row),timestamp(row.scheduled_for),money(row.total_amount),couriers.length ? button('Назначить','assign',row.order_id,true) : 'Нет свободных курьеров'])));
+  filter(queue);
+  clicks('resetqueue', () => queue());
   clicks('assign', (id) => edit(`Назначить курьера · заказ №${id}`, select('Свободный курьер','courier_id',couriers.map(courier => option(courier.id,`${courier.name} · ${courier.transport}`)).join('')), async (data) => {
     await api(`/api/admin/queue/${id}/assign`,'POST',{courier_id:Number(data.courier_id)});
-    await queue();
+    await queue(filters);
     notify('Курьер назначен');
   }, 'Назначить'));
 }
@@ -318,10 +417,16 @@ async function adminUsers(filters = {}, offset = 0) {
   const [roles,rows] = await Promise.all([api('/api/admin/roles'), api(`/api/admin/users?${fields({...filters,offset})}`)]);
   if (active !== 'users') return;
   const roleOptions = (selected) => roles.map(row => option(row.id,roleNames[row.name] ?? row.name,selected)).join('');
-  content.innerHTML = `<h1>Пользователи</h1><form id="filters" class="toolbar">${field('Точный логин','login',filters.login ?? '')}${select('Роль','role_id',option('','Все роли',filters.role_id ?? '') + roleOptions(filters.role_id))}<button type="submit">Найти</button>${button('Добавить пользователя','newuser',1,true)}</form>` + table(['Логин','Роль','Статус','Email','Телефон','Действия'], rows.map(row => [text(row.login),text(roleNames[row.role_name] ?? row.role_name),tag(row.status),text(row.email),text(row.phone),row.login === session.login || row.status === 'DELETED' ? '—' : `<div class="actions">${button('Изменить','edituser',row.account_id)}${button('Удалить','deleteuser',row.account_id)}</div>`]));
+  const actions = (row) => {
+    const profile = button('Профиль','viewuser',row.account_id);
+    const canEdit = row.login !== session.login && row.status !== 'DELETED';
+    return `<div class="actions">${profile}${canEdit ? button('Изменить','edituser',row.account_id) + button('Удалить','deleteuser',row.account_id) : ''}</div>`;
+  };
+  content.innerHTML = `<h1>Пользователи</h1><form id="filters" class="toolbar">${field('Точный логин','login',filters.login ?? '')}${select('Роль','role_id',option('','Все роли',filters.role_id ?? '') + roleOptions(filters.role_id))}<button type="submit">Найти</button>${button('Добавить пользователя','newuser',1,true)}</form>` + table(['Логин','Роль','Статус','Email','Телефон','Действия'], rows.map(row => [text(row.login),text(roleNames[row.role_name] ?? row.role_name),tag(row.status),text(row.email),text(row.phone),actions(row)]));
   content.innerHTML += `<div class="toolbar">${offset ? button('Назад','page',Math.max(0,offset-50)) : ''}${rows.length === 50 ? button('Дальше','page',offset+50) : ''}</div>`;
   filter(adminUsers);
   clicks('page', (value) => adminUsers(filters,value));
+  clicks('viewuser', userDetails);
   const userForm = async (row) => {
     const profiles = row ? await api(`/api/admin/users/${row.account_id}`) : {};
     edit(row ? `Изменить ${row.login}` : 'Добавить пользователя',
@@ -361,12 +466,33 @@ async function adminUsers(filters = {}, offset = 0) {
   }, 'Удалить'));
 }
 
-async function auditLog(filters = {}) {
-  const rows = await api(`/api/admin/audit?${fields(filters)}`);
+async function userDetails(id) {
+  const {account, customer, courier, addresses, order_totals:totals, recent_orders:recent} = await api(`/api/admin/users/${id}`);
+  const profile = account.role_name === 'courier' ? courier : customer;
+  const name = profile && [profile.last_name,profile.first_name,profile.patronymic].filter(Boolean).join(' ');
+  const details = [
+    ['ФИО',text(name || '—')], ['Роль',text(roleNames[account.role_name] ?? account.role_name)],
+    ['Статус',tag(account.status)], ['Телефон',text(account.phone)], ['Email',text(account.email)],
+    ['Дата регистрации',timestamp(account.registered_at)],
+  ];
+  if (account.role_name === 'courier' && courier) details.push(['Способ доставки',text(transportNames[courier.transport] ?? courier.transport)]);
+  let body = `<dl class="profile-details">${details.map(([label,value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join('')}</dl>`;
+  if (totals) {
+    body += `<section class="profile-summary"><h3>Заказы клиента</h3><p>Всего ${text(totals.order_count)} · ${money(totals.order_total)}<br>Завершено ${text(totals.completed_count)} · ${money(totals.completed_total)}</p></section>`;
+    body += `<section><h3>Адреса доставки</h3>${addresses.length ? `<ul class="profile-addresses">${addresses.map(address => `<li>${addressLabel(address)}${address.comment ? `<br><small>${text(address.comment)}</small>` : ''}</li>`).join('')}</ul>` : '<p>Адресов пока нет</p>'}</section>`;
+    body += `<section><h3>Последние заказы</h3>${table(['№','Ресторан','Статус','Сумма'], recent.map(order => [text(order.id),text(order.restaurant_name),tag(order.status),money(order.total_amount)]))}</section>`;
+  }
+  showDetails(`Профиль · ${account.login}`, body);
+}
+
+async function auditLog(filters = {}, page = 1) {
+  const result = await api(`/api/admin/audit?${fields({...filters,page})}`);
+  const rows = result.items;
   if (active !== 'audit') return;
   const actions = option('','Все действия',filters.action ?? '') + Object.entries(actionNames).map(([key,label])=>option(key,label,filters.action)).join('');
   content.innerHTML = `<h1>Журнал действий</h1><form id="filters" class="toolbar">${field('Логин','login',filters.login ?? '')}${field('Дата с','date_from',filters.date_from ?? '', 'type="date"')}${field('Дата по','date_to',filters.date_to ?? '', 'type="date"')}${select('Действие','action',actions)}<button type="submit">Применить</button>${button('Сбросить','reset',1)}</form>` + table(['Дата и время','Пользователь','Действие','Объект','Описание'], rows.map(row=>[timestamp(row.occurred_at),text(row.login),text(actionNames[row.action_type] ?? row.action_type),text([row.object_type,row.object_id].filter(item=>item != null).join(' ') || '—'),text(row.description)]));
   filter(auditLog);
+  pagination(result, (next) => auditLog(filters,next));
   clicks('reset', () => auditLog());
 }
 

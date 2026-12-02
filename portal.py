@@ -1,14 +1,45 @@
 from contextlib import contextmanager
+from datetime import date
 from decimal import Decimal
 from secrets import compare_digest
 from typing import Literal
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, NaiveDatetime, field_validator
 
 from dish_photos import decode_photo, save_photo
+
+
+PAGE_SIZE = 25
+
+
+def read_page(db, sql, parameters, page):
+    if page is None:
+        return db.execute(sql + " LIMIT 100", parameters).fetchall()
+    rows = db.execute(sql + " LIMIT %s OFFSET %s", (*parameters, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE)).fetchall()
+    return {"items": rows[:PAGE_SIZE], "page": page, "has_next": len(rows) > PAGE_SIZE}
+
+
+def delivery_slots(db, restaurant_id, day):
+    return db.execute("""
+        WITH requested_days AS (
+            SELECT %s::date AS day UNION ALL SELECT %s::date - 1
+        ), windows AS (
+            SELECT d.day + h.opens_at + INTERVAL '30 minutes' AS first_slot,
+                   d.day + h.closes_at - INTERVAL '30 minutes' +
+                       CASE WHEN h.closes_at < h.opens_at THEN INTERVAL '1 day' ELSE INTERVAL '0' END AS last_slot
+            FROM requested_days d
+            JOIN public.restaurant_hours h ON h.weekday = EXTRACT(ISODOW FROM d.day)
+            WHERE h.restaurant_id = %s
+        )
+        SELECT DISTINCT slots.start_at
+        FROM windows w
+        CROSS JOIN LATERAL generate_series(w.first_slot, w.last_slot, INTERVAL '30 minutes') AS slots(start_at)
+        WHERE slots.start_at::date = %s AND slots.start_at > LOCALTIMESTAMP
+        ORDER BY slots.start_at
+    """, (day, day, restaurant_id, day)).fetchall()
 
 
 def install_portal(app, get_connection, verify_password):
@@ -87,12 +118,24 @@ def install_portal(app, get_connection, verify_password):
         return {"ok": True}
 
     @api.get("/restaurants")
-    def restaurants(user=Depends(current_user)):
+    def restaurants(search: str = Query(default="", max_length=100), user=Depends(current_user)):
         with database() as db:
+            term = search.strip()
             return db.execute("""
                 SELECT id, name, city, street, house_number, status
-                FROM public.restaurant ORDER BY name, id
-            """).fetchall()
+                FROM public.restaurant WHERE %s = '' OR strpos(lower(name), lower(%s)) > 0
+                ORDER BY name, id
+            """, (term, term)).fetchall()
+
+    @api.get("/restaurants/{restaurant_id}/delivery-slots")
+    def restaurant_delivery_slots(restaurant_id: int, day: date, user=Depends(require_customer)):
+        with database() as db:
+            restaurant = db.execute("SELECT status FROM public.restaurant WHERE id = %s", (restaurant_id,)).fetchone()
+            if restaurant is None:
+                raise HTTPException(404, "Ресторан не найден")
+            if restaurant["status"] != "OPEN":
+                return []
+            return [row["start_at"] for row in delivery_slots(db, restaurant_id, day)]
 
     @api.get("/addresses")
     def addresses(user=Depends(require_customer)):
@@ -113,14 +156,17 @@ def install_portal(app, get_connection, verify_password):
             return row
 
     @api.get("/orders")
-    def orders(user=Depends(require_customer)):
+    def orders(page: int | None = Query(default=None, ge=1, le=100000), user=Depends(require_customer)):
         with database() as db:
-            return db.execute("""
-                SELECT o.id, r.name AS restaurant_name, o.status, o.total_amount, o.created_at
+            return read_page(db, """
+                SELECT o.id, r.name AS restaurant_name, o.status, o.total_amount,
+                       o.created_at, o.scheduled_for, o.comment,
+                       p.method AS payment_method, p.status AS payment_status
                 FROM public.food_order o JOIN public.restaurant r ON r.id = o.restaurant_id
                 JOIN public.delivery_address a ON a.id = o.address_id
-                WHERE a.customer_id = %s ORDER BY o.created_at DESC, o.id DESC LIMIT 100
-            """, (user["customer_id"],)).fetchall()
+                LEFT JOIN public.payment p ON p.order_id = o.id
+                WHERE a.customer_id = %s ORDER BY o.created_at DESC, o.id DESC
+            """, (user["customer_id"],), page)
 
     @api.post("/orders", status_code=201)
     def place_order(data: OrderInput, user=Depends(require_customer)):
@@ -128,12 +174,20 @@ def install_portal(app, get_connection, verify_password):
         if len(quantities) != len(data.items):
             raise HTTPException(422, "Каждое блюдо должно присутствовать в заказе один раз")
         with database() as db:
+            if data.scheduled_for is not None and db.execute(
+                "SELECT %s::timestamp < LOCALTIMESTAMP AS is_past", (data.scheduled_for,)
+            ).fetchone()["is_past"]:
+                raise HTTPException(422, "Время доставки уже прошло")
             address = db.execute("SELECT id FROM public.delivery_address WHERE id = %s AND customer_id = %s FOR SHARE", (data.address_id, user["customer_id"])).fetchone()
             if not address:
                 raise HTTPException(404, "Адрес доставки не найден")
             restaurant = db.execute("SELECT status FROM public.restaurant WHERE id = %s FOR SHARE", (data.restaurant_id,)).fetchone()
             if not restaurant or restaurant["status"] != "OPEN":
                 raise HTTPException(409, "Ресторан сейчас не принимает заказы")
+            if data.scheduled_for is not None:
+                slots = delivery_slots(db, data.restaurant_id, data.scheduled_for.date())
+                if data.scheduled_for not in {row["start_at"] for row in slots}:
+                    raise HTTPException(422, "Выбери доступное время доставки по расписанию ресторана")
             dishes = db.execute("""
                 SELECT id, price FROM public.dish
                 WHERE restaurant_id = %s AND is_available AND id = ANY(%s)
@@ -145,15 +199,19 @@ def install_portal(app, get_connection, verify_password):
             if total > Decimal("99999999.99"):
                 raise HTTPException(422, "Сумма заказа превышает допустимую")
             order = db.execute("""
-                INSERT INTO public.food_order (restaurant_id, address_id, total_amount, comment)
-                VALUES (%s, %s, %s, %s) RETURNING id, total_amount, status
-            """, (data.restaurant_id, data.address_id, total, data.comment)).fetchone()
+                INSERT INTO public.food_order (restaurant_id, address_id, total_amount, scheduled_for, comment)
+                VALUES (%s, %s, %s, %s, %s) RETURNING id, total_amount, status, scheduled_for, comment
+            """, (data.restaurant_id, data.address_id, total, data.scheduled_for, data.comment)).fetchone()
             with db.cursor() as cursor:
                 cursor.executemany("INSERT INTO public.order_item (order_id, dish_id, quantity, unit_price) VALUES (%s, %s, %s, %s)", [
                     (order["id"], dish["id"], quantities[dish["id"]], dish["price"]) for dish in dishes
                 ])
+            payment = db.execute("""
+                INSERT INTO public.payment (order_id, method, status) VALUES (%s, %s, 'PENDING')
+                RETURNING method AS payment_method, status AS payment_status
+            """, (order["id"], data.payment_method)).fetchone()
             audit(db, user["id"], "CREATE", "food_order", order["id"], "Создан заказ")
-            return order
+            return {**order, **payment}
 
     @api.get("/admin/categories")
     def categories(user=Depends(require_admin)):
@@ -253,9 +311,37 @@ def install_portal(app, get_connection, verify_password):
     @api.get("/admin/users/{account_id}")
     def user_profiles(account_id: int, user=Depends(require_admin)):
         with database() as db:
-            customer = db.execute("SELECT last_name, first_name, patronymic FROM public.customer WHERE account_id = %s", (account_id,)).fetchone()
+            account = db.execute("""
+                SELECT u.account_id, u.login, u.role_name, u.status, u.email, u.phone, a.registered_at
+                FROM public.v_users_with_roles u
+                JOIN public.account a ON a.id = u.account_id
+                WHERE u.account_id = %s
+            """, (account_id,)).fetchone()
+            if account is None:
+                raise HTTPException(404, "Учётная запись не найдена")
+            customer = db.execute("SELECT id, last_name, first_name, patronymic FROM public.customer WHERE account_id = %s", (account_id,)).fetchone()
             courier = db.execute("SELECT last_name, first_name, patronymic, transport FROM public.courier WHERE account_id = %s", (account_id,)).fetchone()
-        return {"customer": customer, "courier": courier}
+            addresses, recent_orders, order_totals = [], [], None
+            if customer is not None:
+                addresses = db.execute("""
+                    SELECT id, city, street, house_number, apartment, comment
+                    FROM public.delivery_address WHERE customer_id = %s ORDER BY id
+                """, (customer["id"],)).fetchall()
+                order_totals = db.execute("""
+                    SELECT COUNT(*) AS order_count, COALESCE(SUM(o.total_amount), 0) AS order_total,
+                           COUNT(*) FILTER (WHERE o.status = 'COMPLETED') AS completed_count,
+                           COALESCE(SUM(o.total_amount) FILTER (WHERE o.status = 'COMPLETED'), 0) AS completed_total
+                    FROM public.food_order o JOIN public.delivery_address a ON a.id = o.address_id
+                    WHERE a.customer_id = %s
+                """, (customer["id"],)).fetchone()
+                recent_orders = db.execute("""
+                    SELECT o.id, r.name AS restaurant_name, o.created_at, o.status, o.total_amount
+                    FROM public.food_order o JOIN public.restaurant r ON r.id = o.restaurant_id
+                    JOIN public.delivery_address a ON a.id = o.address_id
+                    WHERE a.customer_id = %s ORDER BY o.created_at DESC, o.id DESC LIMIT 5
+                """, (customer["id"],)).fetchall()
+        return {"account": account, "customer": customer, "courier": courier,
+                "addresses": addresses, "order_totals": order_totals, "recent_orders": recent_orders}
 
     @api.put("/admin/users/{account_id}")
     def update_user(account_id: int, data: AccountEdit, user=Depends(require_admin)):
@@ -287,20 +373,38 @@ def install_portal(app, get_connection, verify_password):
             return {"ok": True}
 
     @api.get("/admin/queue")
-    def dispatch_queue(user=Depends(require_admin)):
+    def dispatch_queue(
+        order_id: int | None = Query(default=None, gt=0, le=2_147_483_647),
+        sort: Literal["scheduled", "number_asc", "number_desc"] = "scheduled",
+        user=Depends(require_admin),
+    ):
+        ordering = {
+            "scheduled": "scheduled_for NULLS LAST, order_id",
+            "number_asc": "order_id ASC",
+            "number_desc": "order_id DESC",
+        }[sort]
+        where = " WHERE order_id = %s" if order_id is not None else ""
+        parameters = (order_id,) if order_id is not None else ()
         with database() as db:
-            return db.execute("SELECT * FROM public.v_dispatch_queue ORDER BY scheduled_for NULLS LAST, order_id LIMIT 200").fetchall()
+            return db.execute(
+                "SELECT * FROM public.v_dispatch_queue" + where + " ORDER BY " + ordering + " LIMIT 200",
+                parameters,
+            ).fetchall()
 
     @api.get("/admin/orders")
-    def admin_orders(status: OrderStatus | None = None, order_id: int | None = None, user=Depends(require_admin)):
+    def admin_orders(status: OrderStatus | None = None, order_id: int | None = None,
+                     page: int | None = Query(default=None, ge=1, le=100000), user=Depends(require_admin)):
         with database() as db:
-            return db.execute("""
-                SELECT o.id, r.name AS restaurant_name, o.status, o.total_amount, o.created_at
+            return read_page(db, """
+                SELECT o.id, r.name AS restaurant_name, o.status, o.total_amount,
+                       o.created_at, o.scheduled_for, o.comment,
+                       p.method AS payment_method, p.status AS payment_status
                 FROM public.food_order o JOIN public.restaurant r ON r.id = o.restaurant_id
+                LEFT JOIN public.payment p ON p.order_id = o.id
                 WHERE (%s::int IS NULL OR o.id = %s) AND
                       (%s::public.food_order_status IS NULL OR o.status = %s)
-                ORDER BY o.created_at DESC, o.id DESC LIMIT 100
-            """, (order_id, order_id, status, status)).fetchall()
+                ORDER BY o.created_at DESC, o.id DESC
+            """, (order_id, order_id, status, status), page)
 
     @api.patch("/admin/orders/{order_id}")
     def update_order(order_id: int, data: OrderUpdate, user=Depends(require_admin)):
@@ -324,6 +428,14 @@ def install_portal(app, get_connection, verify_password):
                     raise HTTPException(409, "У заказа нет действующей доставки")
                 db.execute("UPDATE public.courier SET availability_status = 'AVAILABLE' WHERE id = %s AND availability_status = 'BUSY'", (delivery["courier_id"],))
                 audit(db, user["id"], "UPDATE", "delivery", delivery["id"], "Доставка завершена")
+                payment = db.execute("""
+                    UPDATE public.payment SET status = 'PAID', paid_at = LOCALTIMESTAMP
+                    WHERE order_id = %s AND method IN ('CASH', 'CARD') AND status = 'PENDING'
+                    RETURNING id
+                """, (order_id,)).fetchone()
+                if payment:
+                    audit(db, user["id"], "UPDATE", "payment", payment["id"],
+                          f"Подтверждена оплата при получении заказа №{order_id}")
             db.execute("UPDATE public.food_order SET status = %s WHERE id = %s", (data.status, order_id))
             audit(db, user["id"], "UPDATE", "food_order", order_id, f"Статус заказа: {previous} → {data.status}")
             return {"id": order_id, "status": data.status}
@@ -367,9 +479,8 @@ def install_portal(app, get_connection, verify_password):
             return delivery
 
     @api.get("/admin/audit")
-    def audit_entries(login: str | None = None, date_from: str | None = None, date_to: str | None = None, action: str | None = None, user=Depends(require_admin)):
-        from datetime import date
-
+    def audit_entries(login: str | None = None, date_from: str | None = None, date_to: str | None = None,
+                      action: str | None = None, page: int | None = Query(default=None, ge=1, le=100000), user=Depends(require_admin)):
         clauses, values = [], []
         if login:
             clauses.append("al.account_id = (SELECT id FROM public.account WHERE login = %s)")
@@ -390,10 +501,10 @@ def install_portal(app, get_connection, verify_password):
             values.append(action)
         predicate = " WHERE " + " AND ".join(clauses) if clauses else ""
         with database() as db:
-            return db.execute("""
+            return read_page(db, """
                 SELECT al.id, al.occurred_at, a.login, al.action_type, al.object_type, al.object_id, al.description
                 FROM public.audit_log al LEFT JOIN public.account a ON a.id = al.account_id
-            """ + predicate + " ORDER BY al.occurred_at DESC, al.id DESC LIMIT 100", values).fetchall()
+            """ + predicate + " ORDER BY al.occurred_at DESC, al.id DESC", values, page)
 
     @api.get("/admin/stats")
     def stats(user=Depends(require_admin)):
@@ -467,7 +578,14 @@ class OrderInput(BaseModel):
     restaurant_id: int = Field(gt=0)
     address_id: int = Field(gt=0)
     items: list[OrderItem] = Field(min_length=1, max_length=50)
+    payment_method: Literal["CASH", "CARD", "ONLINE"]
+    scheduled_for: NaiveDatetime | None = None
     comment: str | None = Field(default=None, max_length=500)
+
+    @field_validator("comment")
+    @classmethod
+    def clean_comment(cls, value):
+        return (value.strip() or None) if value else None
 
 
 class DishInput(BaseModel):
