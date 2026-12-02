@@ -4,12 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Доставка еды</title>
-  <link rel="stylesheet" href="/static/style.css">
-  <script defer src="/static/app.js"></script>
+  <link rel="icon" type="image/png" href="/static/logo.png?v=2">
+  <link rel="stylesheet" href="/static/style.css?v=3">
+  <script defer src="/static/app.js?v=3"></script>
 </head>
 <body>
   <section id="login-screen" hidden>
-    <div class="intro"><span class="brand">Доставка еды</span><p>Из любимого ресторана<br>к вашему столу.</p></div>
+    <div class="intro"><span class="brand"><img class="brand-mark" src="/static/logo.png?v=2" width="38" height="38" alt="">Доставка еды</span><p>Из любимого ресторана<br>к вашему столу.</p></div>
     <form id="login-form">
       <h1>Вход в аккаунт</h1>
       <label>Логин<input name="login" autocomplete="username" required maxlength="50"></label>
@@ -18,7 +19,7 @@
     </form>
   </section>
   <div id="workspace" hidden>
-    <aside><div class="brand rail-brand"><span class="rail-label">Доставка еды</span></div><nav id="nav" aria-label="Разделы"></nav>
+    <aside><div class="brand rail-brand"><img class="brand-mark" src="/static/logo.png?v=2" width="30" height="30" alt=""><span class="rail-label">Доставка еды</span></div><nav id="nav" aria-label="Разделы"></nav>
       <div class="identity"><div id="profile-badge"><span id="profile-icon" aria-hidden="true"></span><span class="rail-label profile-text"><strong id="identity"></strong><small id="identity-role"></small></span></div><button id="logout" class="secondary rail-action" aria-label="Выйти" title="Выйти"></button></div>
     </aside>
     <main id="content" tabindex="-1"></main>

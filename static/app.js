@@ -166,8 +166,9 @@ function clearAndLoad(title) { content.innerHTML = `<h1>${text(title)}</h1><p cl
 
 const sectionStorageKey = (account) => `delivery.section.${account.role}.${account.login}`;
 
-async function navigate(section) {
+async function navigate(section, render = screens[section].render) {
   stopMenuScroll();
+  if (section !== 'restaurants') setRestaurantUrl();
   active = section;
   try { sessionStorage.setItem(sectionStorageKey(session), section); }
   catch { /* Navigation still works when storage is disabled. */ }
@@ -176,7 +177,7 @@ async function navigate(section) {
     else element.removeAttribute('aria-current');
   });
   clearAndLoad(screens[section].label);
-  await screens[section].render();
+  await render();
 }
 
 async function signedIn(account, {restoreSection = false} = {}) {
@@ -199,6 +200,11 @@ async function signedIn(account, {restoreSection = false} = {}) {
     try { savedSection = sessionStorage.getItem(sectionStorageKey(account)); }
     catch { /* Open the default section when storage is disabled. */ }
   }
+  const menuParams = new URLSearchParams(location.search);
+  if (account.role === 'customer' && menuParams.has('restaurant')) {
+    await navigate('restaurants', () => restoreRestaurantMenu(menuParams));
+    return;
+  }
   await navigate(sections.includes(savedSection) ? savedSection : sections[0]);
 }
 
@@ -211,20 +217,56 @@ $('#login-form').onsubmit = (event) => {
   });
 };
 
-$('#logout').onclick = () => run(async () => { await api('/api/logout', 'POST'); showLogin(); });
+$('#logout').onclick = () => run(async () => {
+  await api('/api/logout', 'POST');
+  setRestaurantUrl();
+  showLogin();
+});
+
+const restaurantCities = (rows) => [...new Set(rows.map(row => row.city.trim()))].sort((a, b) => a.localeCompare(b, 'ru'));
+
+function setRestaurantUrl(restaurantId, filters = {}, category = '') {
+  const url = new URL(location.href);
+  if (restaurantId == null && !url.searchParams.has('restaurant')) return;
+  for (const [key, value] of Object.entries({restaurant:restaurantId, city:filters.city, search:filters.search, category})) {
+    if (value) url.searchParams.set(key, value);
+    else url.searchParams.delete(key);
+  }
+  if (url.href !== location.href) history.replaceState(history.state, '', url);
+}
+
+async function restoreRestaurantMenu(params) {
+  const id = Number(params.get('restaurant'));
+  if (!Number.isSafeInteger(id) || id < 1) return restaurants();
+  const previousView = content.firstElementChild;
+  const rows = await api('/api/restaurants');
+  if (!session || active !== 'restaurants' || content.firstElementChild !== previousView) return;
+  const restaurant = rows.find(row => row.id === id);
+  if (!restaurant) return restaurants();
+  const cities = restaurantCities(rows);
+  const filters = {
+    search: (params.get('search') ?? '').slice(0, 100),
+    city: cities.includes(params.get('city')) ? params.get('city') : '',
+  };
+  await menu(restaurant, filters, cities, params.get('category') ?? '');
+}
 
 async function restaurants(filters = {}, cities) {
   stopMenuScroll();
+  setRestaurantUrl();
   const searchId = ++restaurantSearchId;
   const previousView = content.firstElementChild;
   const rows = await api(`/api/restaurants?${fields({...filters,include_cover:true})}`);
   if (!session || active !== 'restaurants' || searchId !== restaurantSearchId || content.firstElementChild !== previousView) return;
-  cities ??= [...new Set(rows.map(row => row.city.trim()))].sort((a, b) => a.localeCompare(b, 'ru'));
+  cities ??= restaurantCities(rows);
   const cards = rows.map(row => {
     const isOpen = row.status === 'OPEN';
     const cover = row.cover_dish_id == null
       ? `<div class="restaurant-cover restaurant-cover-placeholder" aria-hidden="true">${icon('restaurants')}</div>`
       : `<img class="restaurant-cover" src="/api/dishes/${text(row.cover_dish_id)}/image" alt="" loading="lazy" decoding="async">`;
+    const hours = row.opens_at && row.closes_at
+      ? `Сегодня ${text(row.opens_at.slice(0, 5))}–${text(row.closes_at.slice(0, 5))}${row.closes_at < row.opens_at ? ' (+1 день)' : ''}`
+      : 'Сегодня часы работы не указаны';
     return `<li class="restaurant-card">
       ${cover}
       <div class="restaurant-card-body">
@@ -232,7 +274,10 @@ async function restaurants(filters = {}, cities) {
           <h2>${text(row.name)}</h2>
           <span class="restaurant-status${isOpen ? ' is-open' : ''}">${isOpen ? 'Открыт' : 'Закрыт'}</span>
         </div>
-        <p>${addressLabel(row)}</p>
+        <div class="restaurant-card-location">
+          <p>${addressLabel(row)}</p>
+          <p class="restaurant-hours">${hours}</p>
+        </div>
         <button type="button" class="secondary" data-menu="${text(row.id)}" aria-label="Открыть меню: ${text(row.name)}">Открыть меню</button>
       </div>
     </li>`;
@@ -246,24 +291,28 @@ async function restaurants(filters = {}, cities) {
   clicks('menu', (id) => menu(rows.find(row => row.id === id), filters, cities));
 }
 
-async function menu(restaurant, filters, cities) {
+async function menu(restaurant, filters, cities, category = '') {
   stopMenuScroll();
+  setRestaurantUrl(restaurant.id, filters, category);
   content.innerHTML = `<section class="restaurant-menu">
     <div class="toolbar">${button('К ресторанам','back',1)}${button('Открыть корзину','gocart',1)}</div>
     <h1>${text(restaurant.name)}</h1>
-    <div class="menu-items"></div>
+    <div class="toolbar menu-category" hidden></div>
+    <div class="menu-items"><p class="muted">Загрузка…</p></div>
     <div class="menu-pagination" aria-live="polite">
-      <button type="button" class="secondary">Загрузить ещё</button>
+      <button type="button" class="secondary" hidden>Загрузить ещё</button>
     </div>
   </section>`;
   window.scrollTo({top:0});
   const view = $('.restaurant-menu');
+  const categoryFilter = view.querySelector('.menu-category');
   const items = view.querySelector('.menu-items');
   const loadButton = view.querySelector('.menu-pagination button');
   const dishes = new Map();
   let nextPage = 1;
   let hasNext = true;
   let loading = false;
+  let generation = 0;
   let observer;
 
   clicks('back', () => restaurants(filters, cities));
@@ -284,13 +333,15 @@ async function menu(restaurant, filters, cities) {
 
   async function loadPage() {
     if (loading || !hasNext) return;
+    const request = generation;
     loading = true;
     observer?.unobserve(loadButton);
     loadButton.disabled = true;
     loadButton.textContent = 'Загрузка…';
     try {
-      const result = await api(`/restaurants/${restaurant.id}/menu?page=${nextPage}`);
-      if (!view.isConnected || active !== 'restaurants' || !session) return;
+      const query = fields({page:nextPage, category_id:category});
+      const result = await api(`/restaurants/${restaurant.id}/menu?${query}`);
+      if (request !== generation || !view.isConnected || active !== 'restaurants' || !session) return;
       const rows = [];
       if (result.page === nextPage) {
         for (const dish of result.items) {
@@ -308,11 +359,15 @@ async function menu(restaurant, filters, cities) {
       loadButton.textContent = 'Загрузить ещё';
       if (hasNext) observer?.observe(loadButton);
     } catch (error) {
+      if (request !== generation || !view.isConnected) return;
+      loadButton.hidden = false;
       loadButton.textContent = 'Повторить загрузку';
       throw error;
     } finally {
-      loading = false;
-      loadButton.disabled = false;
+      if (request === generation) {
+        loading = false;
+        loadButton.disabled = false;
+      }
     }
   }
 
@@ -323,6 +378,29 @@ async function menu(restaurant, filters, cities) {
     menuObserver = observer;
   }
   loadButton.onclick = () => run(loadPage);
+  const categories = await api(`/restaurants/${restaurant.id}/menu/categories`);
+  if (!view.isConnected || active !== 'restaurants' || !session) return;
+  if (!categories.some(item => String(item.id) === category)) {
+    category = '';
+    setRestaurantUrl(restaurant.id, filters);
+  }
+  if (categories.length) {
+    categoryFilter.innerHTML = select('Категория', 'category_id',
+      option('', 'Все категории', category) + categories.map(item => option(item.id, item.name, category)).join(''));
+    categoryFilter.hidden = false;
+    categoryFilter.querySelector('select').onchange = (event) => {
+      category = event.target.value;
+      setRestaurantUrl(restaurant.id, filters, category);
+      generation++;
+      nextPage = 1;
+      hasNext = true;
+      loading = false;
+      dishes.clear();
+      loadButton.hidden = true;
+      items.innerHTML = '<p class="muted">Загрузка…</p>';
+      run(loadPage);
+    };
+  }
   await loadPage();
 }
 

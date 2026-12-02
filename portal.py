@@ -186,6 +186,7 @@ def install_portal(app, get_connection, verify_password):
             city = city.strip()
             return db.execute("""
                 SELECT r.id, r.name, r.city, r.street, r.house_number, r.status,
+                       h.opens_at, h.closes_at,
                        CASE WHEN %s THEN (
                            SELECT m.dish_id
                            FROM public.v_menu_items m
@@ -199,6 +200,8 @@ def install_portal(app, get_connection, verify_password):
                            LIMIT 1
                        ) END AS cover_dish_id
                 FROM public.restaurant r
+                LEFT JOIN public.restaurant_hours h ON h.restaurant_id = r.id
+                    AND h.weekday = EXTRACT(ISODOW FROM CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Minsk')
                 WHERE (%s = '' OR strpos(lower(r.name), lower(%s)) > 0)
                   AND (%s = '' OR lower(btrim(r.city)) = lower(%s))
                 ORDER BY r.name, r.id

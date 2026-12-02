@@ -57,18 +57,34 @@ def home():
 
 
 @app.get("/restaurants/{restaurant_id}/menu")
-def get_menu(restaurant_id: int, page: int | None = Query(default=None, ge=1, le=MAX_PAGE)):
+def get_menu(restaurant_id: int, page: int | None = Query(default=None, ge=1, le=MAX_PAGE),
+             category_id: int | None = Query(default=None, gt=0, le=2147483647)):
     sql = """
         SELECT dish_id, dish_name, category_name, description, price,
                EXISTS (SELECT 1 FROM public.dish_image WHERE dish_id = menu.dish_id) AS has_image
         FROM public.v_menu_items AS menu
         WHERE restaurant_id = %s AND is_available = TRUE
     """
+    parameters = (restaurant_id,)
+    if category_id is not None:
+        sql += " AND category_id = %s"
+        parameters += (category_id,)
     order_by = "category_name, dish_name, dish_id"
     with get_connection() as connection:
         if page is None:
-            return connection.execute(sql + " ORDER BY " + order_by, (restaurant_id,)).fetchall()
-        return read_page(connection, sql, (restaurant_id,), page, order_by=order_by, page_size=12)
+            return connection.execute(sql + " ORDER BY " + order_by, parameters).fetchall()
+        return read_page(connection, sql, parameters, page, order_by=order_by, page_size=12)
+
+
+@app.get("/restaurants/{restaurant_id}/menu/categories")
+def get_menu_categories(restaurant_id: int):
+    with get_connection() as connection:
+        return connection.execute("""
+            SELECT DISTINCT category_id AS id, category_name AS name
+            FROM public.v_menu_items
+            WHERE restaurant_id = %s AND is_available
+            ORDER BY name, id
+        """, (restaurant_id,)).fetchall()
 
 
 @app.post("/auth/check")
@@ -109,7 +125,7 @@ app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 @app.get("/app", include_in_schema=False)
 def user_interface():
-    return FileResponse(static_dir / "index.html")
+    return FileResponse(static_dir / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 install_portal(app, get_connection, verify_password)
