@@ -178,10 +178,12 @@ def install_portal(app, get_connection, verify_password):
         return {"ok": True}
 
     @api.get("/restaurants")
-    def restaurants(search: str = Query(default="", max_length=100), include_cover: bool = False,
+    def restaurants(search: str = Query(default="", max_length=100),
+                    city: str = Query(default="", max_length=100), include_cover: bool = False,
                     user=Depends(current_user)):
         with database() as db:
             term = search.strip()
+            city = city.strip()
             return db.execute("""
                 SELECT r.id, r.name, r.city, r.street, r.house_number, r.status,
                        CASE WHEN %s THEN (
@@ -197,9 +199,10 @@ def install_portal(app, get_connection, verify_password):
                            LIMIT 1
                        ) END AS cover_dish_id
                 FROM public.restaurant r
-                WHERE %s = '' OR strpos(lower(r.name), lower(%s)) > 0
+                WHERE (%s = '' OR strpos(lower(r.name), lower(%s)) > 0)
+                  AND (%s = '' OR lower(btrim(r.city)) = lower(%s))
                 ORDER BY r.name, r.id
-            """, (include_cover, term, term)).fetchall()
+            """, (include_cover, term, term, city, city)).fetchall()
 
     @api.get("/restaurants/{restaurant_id}/delivery-slots")
     def restaurant_delivery_slots(restaurant_id: int, day: date, user=Depends(require_customer)):

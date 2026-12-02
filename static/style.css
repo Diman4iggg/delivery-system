@@ -87,6 +87,8 @@ label{display:grid;gap:.3rem;font-weight:600;color:#3e342c}input,select,textarea
 .restaurant-card-body button { align-self:stretch; margin-top:auto; }
 .restaurant-status { padding:.16rem .45rem; border-radius:6px; background:#f4eee8; color:#65564a; font-size:.78rem; font-weight:600; }
 .restaurant-status.is-open { background:#e9f2e7; color:#31583a; }
+.menu-pagination { display:flex; justify-content:center; padding-top:.85rem; }
+.menu-pagination:has(button[hidden]) { display:none; }
 @media (width <= 740px) {
   #workspace { grid-template-columns:minmax(0,1fr); }
 }

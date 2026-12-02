@@ -6,14 +6,14 @@ from pathlib import Path
 
 import psycopg
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
-from portal import install_portal
+from portal import MAX_PAGE, install_portal, read_page
 
 load_dotenv(Path(__file__).with_name(".env"))
 
@@ -57,18 +57,18 @@ def home():
 
 
 @app.get("/restaurants/{restaurant_id}/menu")
-def get_menu(restaurant_id: int):
+def get_menu(restaurant_id: int, page: int | None = Query(default=None, ge=1, le=MAX_PAGE)):
+    sql = """
+        SELECT dish_id, dish_name, category_name, description, price,
+               EXISTS (SELECT 1 FROM public.dish_image WHERE dish_id = menu.dish_id) AS has_image
+        FROM public.v_menu_items AS menu
+        WHERE restaurant_id = %s AND is_available = TRUE
+    """
+    order_by = "category_name, dish_name, dish_id"
     with get_connection() as connection:
-        return connection.execute(
-            """
-            SELECT dish_id, dish_name, category_name, description, price,
-                   EXISTS (SELECT 1 FROM public.dish_image WHERE dish_id = menu.dish_id) AS has_image
-            FROM public.v_menu_items AS menu
-            WHERE restaurant_id = %s AND is_available = TRUE
-            ORDER BY category_name, dish_name, dish_id
-            """,
-            (restaurant_id,),
-        ).fetchall()
+        if page is None:
+            return connection.execute(sql + " ORDER BY " + order_by, (restaurant_id,)).fetchall()
+        return read_page(connection, sql, (restaurant_id,), page, order_by=order_by, page_size=12)
 
 
 @app.post("/auth/check")
