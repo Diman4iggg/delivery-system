@@ -53,11 +53,32 @@ function restoreCart(login) {
 
 function saveCart() {
   if (session?.role !== 'customer') return;
+  updateCartControls();
   try {
     const key = `delivery.cart.${session.login}`;
     if (cart.items.size) localStorage.setItem(key, JSON.stringify({restaurant:cart.restaurant, items:[...cart.items.values()]}));
     else localStorage.removeItem(key);
   } catch { /* The current cart stays usable in memory. */ }
+}
+
+const cartTotal = () => [...cart.items.values()].reduce((total, item) => total + item.price * item.quantity, 0);
+
+function updateCartControls() {
+  const quantity = [...cart.items.values()].reduce((total, item) => total + item.quantity, 0);
+  const navButton = $('#nav button[data-section="cart"]');
+  if (navButton) {
+    const label = quantity ? `Корзина (${quantity})` : 'Корзина';
+    navButton.querySelector('.rail-label').textContent = label;
+    navButton.setAttribute('aria-label', label);
+    navButton.title = label;
+  }
+  const shortcut = $('.cart-shortcut');
+  if (shortcut) {
+    shortcut.hidden = quantity === 0;
+    const amount = money(cartTotal());
+    shortcut.querySelector('span').textContent = amount;
+    shortcut.setAttribute('aria-label', `В корзину, сумма ${amount}`);
+  }
 }
 
 class RequestError extends Error {
@@ -117,8 +138,14 @@ const fields = (values) => new URLSearchParams(Object.entries(values).filter(([,
 
 function edit(title, body, save, buttonText = 'Сохранить', presentation = 'modal') {
   dialog.classList.toggle('drawer', presentation === 'drawer');
+  dialog.classList.toggle('order-dialog', presentation === 'order');
   dialog.setAttribute('aria-labelledby','editor-title');
   editor.innerHTML = `<h2 id="editor-title">${text(title)}</h2>${body}<p id="editor-error" class="form-error" role="alert" hidden></p><div class="actions"><button type="submit">${text(buttonText)}</button><button type="button" id="cancel-editor" class="secondary">Отмена</button></div>`;
+  if (presentation === 'order') {
+    const heading = editor.querySelector('#editor-title');
+    heading.tabIndex = -1;
+    heading.autofocus = true;
+  }
   $('#cancel-editor').onclick = () => dialog.close();
   editor.onsubmit = (event) => {
     event.preventDefault();
@@ -140,6 +167,7 @@ function edit(title, body, save, buttonText = 'Сохранить', presentation
 }
 
 function showDetails(title, body) {
+  dialog.classList.remove('order-dialog');
   dialog.classList.add('drawer');
   dialog.setAttribute('aria-labelledby','editor-title');
   editor.innerHTML = `<h2 id="editor-title">${text(title)}</h2>${body}<div><button type="button" class="secondary" id="close-details">Закрыть</button></div>`;
@@ -197,6 +225,7 @@ async function signedIn(account, {restoreSection = false} = {}) {
     const {label, graphic} = screens[section];
     return `<button type="button" class="rail-action" data-section="${section}" title="${label}" aria-label="${label}">${icon(graphic)}<span class="rail-label">${label}</span></button>`;
   }).join('');
+  if (account.role === 'customer') updateCartControls();
   $('#nav').querySelectorAll('button').forEach(element => { element.onclick = () => run(() => navigate(element.dataset.section)); });
   let savedSection;
   if (restoreSection) {
@@ -332,7 +361,9 @@ async function menu(restaurant, filters, cities, category = '') {
     <div class="menu-pagination" aria-live="polite">
       <button type="button" class="secondary" hidden>Загрузить ещё</button>
     </div>
+    <button type="button" class="cart-shortcut" data-cartshortcut="1" hidden><span></span>${icon('cart')}</button>
   </section>`;
+  updateCartControls();
   window.scrollTo({top:0});
   const view = $('.restaurant-menu');
   const categoryFilter = view.querySelector('.menu-category');
@@ -347,6 +378,10 @@ async function menu(restaurant, filters, cities, category = '') {
 
   clicks('back', () => restaurants(filters, cities));
   clicks('gocart', () => navigate('cart'));
+  clicks('cartshortcut', async () => {
+    await navigate('cart');
+    if (active === 'cart') window.scrollTo({top:0});
+  });
   items.onclick = (event) => {
     const target = event.target.closest('[data-add]');
     if (!target) return;
@@ -446,7 +481,7 @@ async function renderCart() {
   if (active !== 'cart' || !view.isConnected) return;
   const items = [...cart.items.values()];
   content.innerHTML += `<h2>${text(cart.restaurant.name)}</h2>` + table(['Блюдо', 'Количество', 'Сумма', ''], items.map(item => [text(item.dish_name), `${button('−','less',item.dish_id)} ${item.quantity} ${button('+','more',item.dish_id)}`, money(item.price * item.quantity), button('Удалить','remove',item.dish_id)]));
-  content.innerHTML += `<p class="cart-total">Итого ${money(items.reduce((total,item) => total + item.price * item.quantity, 0))}</p>`;
+  content.innerHTML += `<p class="cart-total">Итого ${money(cartTotal())}</p>`;
   const nextDay = delivery.earliest_slot?.slice(0, 10);
   if (!delivery.can_order_now && !nextDay) {
     content.innerHTML += '<p class="empty">Ресторан сейчас не принимает заказы. Доступного времени доставки пока нет.</p>';
@@ -576,22 +611,67 @@ async function myOrders(page = 1) {
   pagination(result, myOrders);
 }
 
+const orderNextActions = {
+  CREATED: {status:'CONFIRMED', label:'Подтвердить заказ'},
+  CONFIRMED: {status:'PREPARING', label:'Начать готовить'},
+  PREPARING: {status:'READY', label:'Отметить готовым'},
+  DELIVERING: {status:'COMPLETED', label:'Завершить доставку'},
+};
+const cancellableOrderStatuses = new Set(['CREATED','CONFIRMED','PREPARING','READY']);
+
+function showOrderActions(order, reload) {
+  const next = orderNextActions[order.status];
+  const canCancel = cancellableOrderStatuses.has(order.status);
+  const title = `Заказ №${order.id}`;
+  const summary = `<div class="order-summary">
+    <div class="order-summary-heading"><strong>${text(order.restaurant_name)}</strong>${tag(order.status)}</div>
+    <dl>
+      <div><dt>Доставка</dt><dd>${order.scheduled_for ? timestamp(order.scheduled_for) : 'Как можно скорее'}</dd></div>
+      <div><dt>Сумма заказа</dt><dd>${money(order.total_amount)}</dd></div>
+    </dl>
+  </div>`;
+  const changeStatus = async (status) => {
+    await api(`/api/admin/orders/${order.id}`, 'PATCH', {status});
+    await reload();
+    notify(status === 'CANCELLED' ? 'Заказ отменён' : 'Статус изменён');
+  };
+  const confirmCancellation = () => {
+    if (dialog.open) dialog.close();
+    edit(title, `${summary}<p class="order-cancellation-copy">Отменить этот заказ?</p>`,
+      () => changeStatus('CANCELLED'), 'Подтвердить отмену', 'order');
+  };
+  if (!next) {
+    if (canCancel) confirmCancellation();
+    return;
+  }
+  edit(title, summary, () => changeStatus(next.status), next.label, 'order');
+  const close = editor.querySelector('#cancel-editor');
+  close.textContent = '×';
+  close.classList.add('order-dialog-close');
+  close.setAttribute('aria-label', 'Закрыть');
+  if (canCancel) {
+    editor.querySelector('.actions').insertAdjacentHTML('beforeend',
+      '<button type="button" class="secondary order-cancel-action">Отменить заказ</button>');
+    editor.querySelector('.order-cancel-action').onclick = () => {
+      if (!editor.querySelector('[type=submit]').disabled) confirmCancellation();
+    };
+  }
+}
+
 async function adminOrders(filters = {}, page = 1) {
   const result = await api(`/api/admin/orders?${fields({...filters,page})}`);
   const rows = result.items;
   if (active !== 'adminorders') return;
   const choices = option('', 'Все статусы', filters.status ?? '') + Object.keys(statusNames).slice(0,7).map(id => option(id,statusNames[id],filters.status)).join('');
-  const transitions = {CREATED:['CONFIRMED','CANCELLED'], CONFIRMED:['PREPARING','CANCELLED'], PREPARING:['READY','CANCELLED'], READY:['CANCELLED'], DELIVERING:['COMPLETED']};
-  content.innerHTML = `<h1>Заказы</h1><form id="filters" class="toolbar">${field('Номер заказа','order_id',filters.order_id ?? '', 'type="number" min="1"')}${select('Статус','status',choices)}<button type="submit">Найти</button></form>` + table([...orderHeads, 'Действие'], rows.map(row => [...orderCells(row), transitions[row.status] ? button('Изменить статус','editorder',row.id) : '—']));
+  content.innerHTML = `<h1>Заказы</h1><form id="filters" class="toolbar">${field('Номер заказа','order_id',filters.order_id ?? '', 'type="number" min="1"')}${select('Статус','status',choices)}<button type="submit">Найти</button></form>` + table([...orderHeads, 'Действие'], rows.map(row => {
+    const action = orderNextActions[row.status] ? 'Изменить статус'
+      : cancellableOrderStatuses.has(row.status) ? 'Отменить заказ' : '';
+    return [...orderCells(row), action ? button(action,'editorder',row.id) : '—'];
+  }));
   filter(adminOrders);
   pagination(result, (next) => adminOrders(filters,next));
   clicks('editorder', (id) => {
-    const order = rows.find(row => row.id === id);
-    edit(`Заказ №${id}`, select('Новый статус','status',transitions[order.status].map(value => option(value,statusNames[value])).join('')), async (data) => {
-      await api(`/api/admin/orders/${id}`,'PATCH',data);
-      await adminOrders(filters,result.page);
-      notify('Статус изменён');
-    });
+    showOrderActions(rows.find(row => row.id === id), () => adminOrders(filters,result.page));
   });
 }
 
